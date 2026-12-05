@@ -1,0 +1,8 @@
+streamlit>=1.36,<2
+pandas>=2.0,<3
+numpy>=1.26,<3
+scikit-learn>=1.4,<2
+pypdf>=4,<7
+python-pptx>=0.6.23,<2
+openpyxl>=3.1,<4
+openai>=1.40,<3
