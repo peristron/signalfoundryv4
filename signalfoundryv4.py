@@ -20,7 +20,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.0.0"
+APP_VERSION = "4.1.0"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -48,6 +48,22 @@ class Passage:
 
 def clean_text(value):
     return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def normalize_source_text(value):
+    """Conservative OCR cleanup. Never change the original uploaded file."""
+    value = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    value = value.replace("\u00ad", "")
+    # Rejoin only explicit end-of-line hyphenation, not ordinary compound words.
+    value = re.sub(r"(?<=[A-Za-z])-[ \t]*\n[ \t]*(?=[a-z])", "", value)
+    value = re.sub(r"[ \t]+", " ", value)
+    return value
+
+
+def fingerprint(text):
+    # Robust against OCR punctuation, whitespace, and repeated quotations.
+    return " ".join(re.findall(r"[a-z]+", text.lower()))
+
 
 
 def decode_bytes(blob):
@@ -96,7 +112,7 @@ def parse_file(filename, blob):
     """Yield (source location, text). No files are written to disk."""
     ext = Path(filename).suffix.lower()
     if ext in (".txt", ".md", ".vtt", ".srt"):
-        raw = decode_bytes(blob)
+        raw = normalize_source_text(decode_bytes(blob))
         if ext in (".vtt", ".srt"):
             raw = re.sub(r"(?m)^\s*(?:WEBVTT|\d+|\d\d:\d\d:\d\d[.,]\d+\s+-->.*)$", "", raw)
         for idx, para in enumerate(re.split(r"\n\s*\n", raw), 1):
@@ -166,7 +182,7 @@ def make_passages(files, pasted):
                 for segment in split_paragraph(text):
                     if len(segment) < 35:
                         continue
-                    digest = hashlib.sha256(segment.lower().encode()).hexdigest()
+                    digest = hashlib.sha256(fingerprint(segment).encode()).hexdigest()
                     if digest in seen:
                         continue
                     seen.add(digest)
@@ -213,84 +229,91 @@ def build_analysis(passages, profile):
     for t in range(topic_count):
         order = np.argsort(-H[t])[:7]
         ids = np.argsort(-W[:, t])[:min(5, len(texts))]
-        topics.append({"name": " · ".join(str(terms[i]) for i in order[:3]),
+        topics.append({"name": " 路 ".join(str(terms[i]) for i in order[:3]),
                        "terms": [str(terms[i]) for i in order],
                        "support": int(sum(np.argmax(W, axis=1) == t)),
                        "evidence": [int(i) for i in ids if W[i, t] > 0]})
-    # Distinctive phrases and supporting excerpts across source documents.
     sources = sorted({p.source for p in passages})
     findings = []
+    assignments = np.argmax(W, axis=1)
+    # Topic co-activation is a candidate relationship, NOT a semantic inference.
+    # Require repeated evidence across non-adjacent passages to reduce quotation artifacts.
+    norm_w = W / np.maximum(W.sum(axis=1, keepdims=True), 1e-10)
+    candidates = []
+    for a in range(topic_count):
+        for b in range(a + 1, topic_count):
+            # A passage must contain appreciable evidence of BOTH themes.
+            both = np.minimum(norm_w[:, a], norm_w[:, b])
+            ranked = np.argsort(-both)
+            eligible = [int(i) for i in ranked if both[i] >= .13 and len(tokens(texts[i])) >= 20]
+            if len(eligible) < 4:
+                continue
+            selected = []
+            for i in eligible:
+                if all(abs(i - j) > 2 for j in selected):
+                    selected.append(i)
+                if len(selected) == 4:
+                    break
+            if len(selected) < 3:
+                continue
+            # Downweight generic overlapping labels and near-identical topic components.
+            top_a = set(topics[a]["terms"][:5]); top_b = set(topics[b]["terms"][:5])
+            if len(top_a & top_b) >= 3:
+                continue
+            strength = float(np.mean([both[i] for i in selected])) * math.log1p(len(eligible))
+            candidates.append((strength, a, b, selected, len(eligible)))
+    candidates.sort(reverse=True)
+    used_pairs = set()
+    for strength, a, b, selected, count in candidates:
+        if len(used_pairs) >= 5:
+            break
+        used_pairs.add((a, b))
+        left, right = topics[a], topics[b]
+        label_a = ", ".join(left["terms"][:2]); label_b = ", ".join(right["terms"][:2])
+        findings.append({"kind": "Theme connection",
+                         "title": f"Connection to investigate: {label_a} / {label_b}",
+                         "summary": f"These two topic patterns occur together in {count} passages. This is evidence of thematic overlap, not yet an explanation of why they are related. Compare the excerpts to identify a shared argument, dependency, or distinction.",
+                         "evidence": selected[:3], "source_count": len({passages[i].source for i in selected}),
+                         "strength": min(1., strength),
+                         "caution": "Co-occurrence cannot establish causality, agreement, or contradiction."})
+    # Show thematic coverage, but do not mislabel bare topic terms as discoveries.
     for topic in topics:
         ids = topic["evidence"]
-        if not ids:
+        if not ids or topic["support"] < 2:
             continue
-        finding_sources = {passages[i].source for i in ids}
         findings.append({"kind": "Theme", "title": topic["name"],
-                         "summary": f"Related language appears across {topic['support']} passages. The terms suggest a possible theme; inspect excerpts to determine its meaning.",
-                         "evidence": ids[:4], "source_count": len(finding_sources),
-                         "strength": min(1., (topic["support"] / max(3, len(texts) * 0.15)) * .65 + len(finding_sources) / max(1, len(sources)) * .35),
-                         "caution": "Topic labels are generated from co-occurring terms, not verified interpretations."})
-    # Tension candidates: passages sharing vocabulary, but differing in negation.
-    # Similarity is lexical, so never call these verified contradictions.
+                         "summary": f"This vocabulary pattern is dominant in {topic['support']} passages. It is a map of subject matter, not a synthesized interpretation.",
+                         "evidence": ids[:3], "source_count": len({passages[i].source for i in ids}),
+                         "strength": min(1., topic["support"] / max(5, len(texts) * .15)),
+                         "caution": "Review the passages before inferring what the author means."})
+    # Keep unusual passages as exploratory leads, not conclusions. Suppress fragments.
     similarities = cosine_similarity(X)
-    neg = [bool(NEGATIONS.search(p.text)) for p in passages]
-    tension_candidates = []
-    for i in range(len(passages)):
-        if len(tension_candidates) >= 600:
-            break
-        if not neg[i]:
-            continue
-        close = np.argsort(-similarities[i])
-        for j in close[1:16]:
-            j = int(j)
-            if i == j or neg[j] or similarities[i, j] < .18:
-                continue
-            shared = set(keywords(passages[i].text, 20)) & set(keywords(passages[j].text, 20))
-            if len(shared) < 2:
-                continue
-            tension_candidates.append((float(similarities[i, j]), i, j, shared))
-    tension_candidates.sort(reverse=True)
-    used = set()
-    for score, i, j, shared in tension_candidates:
-        key = tuple(sorted((i, j)))
-        if key in used or len([f for f in findings if f["kind"] == "Possible tension"]) >= 5:
-            continue
-        used.add(key)
-        findings.append({"kind": "Possible tension", "title": "Different wording around: " + ", ".join(sorted(shared)[:4]),
-                         "summary": "Two related passages differ in their use of negative language. They may describe different conditions, not a contradiction.",
-                         "evidence": [i, j], "source_count": len({passages[i].source, passages[j].source}),
-                         "strength": min(.7, score),
-                         "caution": "Heuristic candidate only. Check scope, timing, speaker and actual claims before drawing conclusions."})
-    # Unusual but coherent excerpts: strong terms with low average similarity to other passages.
-    density = np.asarray(similarities.sum(axis=1)).ravel() / len(passages)
-    novelty = np.argsort(density)
-    for idx in novelty:
+    density = (np.asarray(similarities.sum(axis=1)).ravel() - 1) / max(1, len(passages) - 1)
+    for idx in np.argsort(density):
         i = int(idx)
-        if len([f for f in findings if f["kind"] == "Outlier"]) >= 3:
+        if sum(f["kind"] == "Unusual language" for f in findings) >= 2:
             break
-        if len(tokens(passages[i].text)) < 9:
+        if len(tokens(passages[i].text)) < 35 or len(passages[i].text) < 180:
             continue
-        if density[i] > np.median(density) * .7:
+        if density[i] >= np.median(density) * .65:
             break
-        title = ", ".join(keywords(passages[i].text, 4))
-        findings.append({"kind": "Outlier", "title": "Unusual passage: " + title,
-                         "summary": "This passage uses relatively different vocabulary from the rest of the corpus. It may represent a minority perspective, an exception, or unrelated material.",
-                         "evidence": [i], "source_count": 1,
-                         "strength": min(.6, max(.1, 1 - float(density[i]) / max(.001, float(np.median(density))))),
-                         "caution": "Lexical unusualness is not proof of significance."})
-    # Contrast and causal language can guide exploration but does not prove a relationship.
-    for label, pattern in (("Contrast cue", CONTRAST), ("Causal claim", CAUSAL)):
-        ranked = sorted((i for i, p in enumerate(passages) if pattern.search(p.text)),
-                        key=lambda i: float(np.max(W[i])), reverse=True)
-        if ranked:
-            chosen = ranked[:3]
-            findings.append({"kind": label, "title": f"{len(ranked)} passages with {label.lower()} language",
-                             "summary": "These passages explicitly signal a contrast or causal explanation worth examining. Their claims have not been independently validated.",
-                             "evidence": chosen, "source_count": len({passages[i].source for i in chosen}),
-                             "strength": min(.65, len(ranked) / max(3, len(passages) * .12)),
-                             "caution": "A linguistic cue identifies a statement, not whether the statement is true."})
-    priority = {"Possible tension": 0, "Causal claim": 1, "Contrast cue": 2, "Theme": 3, "Outlier": 4}
-    findings.sort(key=lambda f: (priority[f["kind"]], -f["strength"]))
+        findings.append({"kind": "Unusual language",
+                         "title": "Distinctive passage: " + ", ".join(keywords(passages[i].text, 4)),
+                         "summary": "This passage differs lexically from most of the collection. Its significance is unknown; it may simply be an example or digression.",
+                         "evidence": [i], "source_count": 1, "strength": .25,
+                         "caution": "Unusual wording is not evidence of a minority viewpoint or a substantive discovery."})
+    # Remove duplicate findings with strongly overlapping evidence or near-identical titles.
+    unique = []
+    for f in findings:
+        sig = fingerprint(f["title"])
+        ev = set(f["evidence"])
+        if any((sig == fingerprint(g["title"])) or
+               (f["kind"] == g["kind"] and len(ev & set(g["evidence"])) >= 2)
+               for g in unique):
+            continue
+        unique.append(f)
+    priority = {"Theme connection": 0, "Theme": 1, "Unusual language": 2}
+    findings = sorted(unique, key=lambda f: (priority[f["kind"]], -f["strength"]))
     return {"passages": passages, "profile": profile, "topics": topics,
             "findings": findings, "terms": common, "X": X, "vectorizer": vec,
             "sources": sources, "W": W}
@@ -301,7 +324,7 @@ def evidence_view(analysis, ids, show_heading=True):
     for i in ids:
         p = passages[int(i)]
         if show_heading:
-            st.caption(f"Evidence {p.pid} · {p.source} · {p.location}")
+            st.caption(f"Evidence {p.pid} 路 {p.source} 路 {p.location}")
         st.write(p.text)
 
 
@@ -340,9 +363,9 @@ def ask_ai(analysis, question, matches):
 
 
 def export_report(analysis):
-    rows = ["# Signal Foundry v4 · Discovery Report", "", f"Profile: {analysis['profile']}",
+    rows = ["# Signal Foundry v4 路 Discovery Report", "", f"Profile: {analysis['profile']}",
             f"Passages: {len(analysis['passages'])}; sources: {len(analysis['sources'])}",
-            "", "Findings are exploratory candidates, not verified conclusions.", ""]
+            "", "Findings are exploratory candidates, not verified conclusions. Theme connections indicate co-occurrence, not validated semantic relationships.", ""]
     for idx, finding in enumerate(analysis["findings"], 1):
         rows += [f"## {idx}. {finding['title']} ({finding['kind']})", "", finding["summary"],
                  "", f"Caution: {finding['caution']}", ""]
@@ -353,7 +376,7 @@ def export_report(analysis):
 
 
 def main():
-    st.set_page_config(page_title="Signal Foundry v4", page_icon="🔎", layout="wide")
+    st.set_page_config(page_title="Signal Foundry v4", page_icon="馃攷", layout="wide")
     st.title("Signal Foundry v4")
     st.caption("Discover patterns. Examine evidence. Investigate deeper.")
     if "analysis" not in st.session_state:
@@ -371,7 +394,7 @@ def main():
                 st.session_state.analysis = None
                 st.rerun()
         st.divider()
-        st.caption(f"Version {APP_VERSION} · No database · Local computational analysis")
+        st.caption(f"Version {APP_VERSION} 路 No database 路 Local computational analysis")
     if run:
         if not files and not pasted.strip():
             st.warning("Upload at least one file or paste some text.")
@@ -389,7 +412,7 @@ def main():
     analysis = st.session_state.analysis
     if not analysis:
         st.info("Upload files or paste text, then select **Analyze and discover**.")
-        st.write("**Discover:** candidate themes, tensions, outliers and causal language, with source excerpts.")
+        st.write("**Discover:** cross-theme connections, recurring themes and unusual language, with source excerpts.")
         st.write("**Explore:** themes, terms, source evidence and searchable passages.")
         st.write("**Ask:** retrieve relevant passages and optionally request AI-assisted interpretation.")
         return
@@ -398,10 +421,11 @@ def main():
     a.metric("Passages analyzed", f"{len(passages):,}")
     b.metric("Sources", len(analysis["sources"]))
     c.metric("Candidate findings", len(analysis["findings"]))
-    st.caption("Exploratory analysis. Findings are not verified facts, and lexical differences are not automatically contradictions.")
+    st.caption("Exploratory analysis. Topic overlap is not proof of a meaningful relationship; the application does not claim to verify contradictions.")
     tab_discover, tab_explore, tab_ask = st.tabs(["Discover", "Explore", "Ask"])
     with tab_discover:
-        st.subheader("Candidate discoveries")
+        st.subheader("Discovery leads")
+        st.caption("Theme connections are statistical leads, not semantic conclusions. Claim-level contradictions require stronger verification and are not asserted by this version.")
         if not analysis["findings"]:
             st.info("No sufficiently supported candidate findings were detected.")
         for idx, finding in enumerate(analysis["findings"], 1):
@@ -441,7 +465,7 @@ def main():
             else:
                 st.write("**Relevant source excerpts**")
                 for i, score in matches:
-                    with st.expander(f"Evidence {passages[i].pid} · {passages[i].source} · similarity {score:.2f}"):
+                    with st.expander(f"Evidence {passages[i].pid} 路 {passages[i].source} 路 similarity {score:.2f}"):
                         evidence_view(analysis, [i])
                 if ai_available():
                     st.warning("Optional AI interpretation sends the displayed excerpts and question to the configured external AI provider. Do not enable for confidential material unless authorized.")
