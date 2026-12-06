@@ -20,7 +20,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.6.0"
+APP_VERSION = "4.6.1"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -937,6 +937,9 @@ def _extract_statement(sentence):
         return None
     auxiliary = clean_text(match.group('verb') or '').lower()
     negative = bool(re.search(r'\b(?:not|cannot|never|no longer)\b|can\'t', auxiliary))
+    if re.match(r'^(?:not|never|no longer)\s+', obj, re.I):
+        negative = True
+        obj = re.sub(r'^(?:not|never|no longer)\s+', '', obj, count=1, flags=re.I)
     modal = ('conditional' if re.search(r'\b(?:if|unless|provided that)\b', sentence, re.I)
              else 'qualified' if auxiliary in {'may', 'might', 'can', 'could', 'would'}
              else 'required' if auxiliary in {'must', 'should'} else 'stated')
@@ -944,6 +947,134 @@ def _extract_statement(sentence):
     return {'subject': subject, 'relation': relation, 'object': obj,
             'negative': negative, 'modal': modal, 'attributed': attribution,
             'sentence': sentence, 'words': _claim_tokens(obj)}
+
+
+# Claim observations: modest English patterns, not a dependency parser.
+# Every observation retains the original sentence and the actor whose statement
+# is being reported. Claims do not imply that an actor's report is true.
+REPORTING_VERBS = {
+    "reported": "report", "reports": "report", "report": "report",
+    "found": "find", "finds": "find", "finding": "find",
+    "identified": "identify", "identifies": "identify",
+    "stated": "state", "states": "state", "suggested": "suggest",
+    "suggests": "suggest", "recommended": "recommend", "recommends": "recommend",
+    "observed": "observe", "observes": "observe", "concluded": "conclude",
+    "concludes": "conclude", "determined": "determine",
+    "highlighted": "highlight", "highlight": "highlight",
+    "noted": "note", "notes": "note", "argued": "argue",
+    "argues": "argue", "indicated": "indicate", "indicates": "indicate",
+    "emphasized": "emphasize", "emphasizes": "emphasize",
+    "reviewed": "review", "solicited": "solicit", "evaluated": "evaluate",
+}
+ADDITIONAL_RELATIONS = {
+    "continued": "continue", "continues": "continue", "remained": "remain",
+    "remains": "remain", "provided": "provide", "provides": "provide",
+    "included": "include", "includes": "include", "covered": "cover",
+    "covers": "cover", "addressed": "address", "addresses": "address",
+    "measured": "measure", "measures": "measure", "considered": "consider",
+    "considers": "consider", "described": "describe", "describes": "describe",
+    "acknowledged": "acknowledge", "acknowledges": "acknowledge",
+    "indicated": "indicate", "indicates": "indicate",
+}
+CLAIM_VERB_MAP = {**CLAIM_VERB_ROOTS, **REPORTING_VERBS, **ADDITIONAL_RELATIONS}
+_CLAIM_VERBS = sorted(CLAIM_VERB_MAP, key=len, reverse=True)
+_CLAIM_FINITES = re.compile(r"\b(?P<aux>does\s+not|do\s+not|did\s+not|is\s+not|are\s+not|was\s+not|were\s+not|cannot|can't|must|may|might|should|can|could|will|would|has|have|had)?\s*(?P<verb>" + "|".join(re.escape(x) for x in _CLAIM_VERBS) + r")\b", re.I)
+_CLAIM_BAD_TOKENS = {"and", "but", "or", "if", "when", "where", "that", "because", "however", "while", "although", "which", "who", "they", "we", "you", "he", "she", "it", "there", "here", "this", "these", "those", "something", "someone"}
+_CLAIM_QUALIFIERS = re.compile(r"\b(?:if|unless|only|during|when|while|in\s+\d{4}|from\s+\d{4}|among|some|most|may|might|could|should|according to|based on)\b", re.I)
+_CLAIM_ATTRIBUTION = re.compile(r"\b(?:reported|stated|suggested|identified|highlighted|observed|found|recommended|argued|concluded|noted|indicated|according to)\b", re.I)
+
+
+def _claim_subject(raw):
+    raw = clean_text(raw).strip(' ,:;()')
+    raw = re.sub(r"^(?:however|meanwhile|overall|in contrast|further|specifically|also|therefore|for example)\s*,?\s+", "", raw, flags=re.I)
+    raw = re.sub(r"^\b(?:the|a|an|these|those|this|our|their)\s+", "", raw, flags=re.I)
+    raw = re.sub(r"^to do so,\s*", "", raw, flags=re.I)
+    raw = re.sub(r"\s+(?:also|most often)$", "", raw, flags=re.I)
+    words = raw.split()
+    if not words or len(words) > 12 or len(raw) < 3 or len(raw) > 125:
+        return ""
+    if words[0].lower() in _CLAIM_BAD_TOKENS or any(c in raw for c in '"“”?!'):
+        return ""
+    # Avoid asserting that a dangling preposition is part of an entity name.
+    if words[-1].lower() in {'to', 'for', 'of', 'by', 'with', 'in', 'on', 'from', 'at'}:
+        return ""
+    return raw.lower()
+
+
+def _extract_claims(sentence):
+    """Produce at most two traceable claims from one unbroken sentence.
+
+    Not exhaustive: quoted, ambiguous, and embedded constructions are preserved
+    as observations but never promoted as verified assertions.
+    """
+    sentence = clean_text(sentence)
+    if not (28 <= len(sentence) <= 750) or _ocr_risk(sentence):
+        return []
+    simple = _extract_statement(sentence)
+    out = []
+    if simple:
+        out.append({**simple, 'actor': ('unattributed' if not simple['attributed'] else 'uncertain speaker'),
+                    'pattern': 'explicit assertion', 'qualification': bool(_CLAIM_QUALIFIERS.search(sentence)),
+                    'uncertain': simple['attributed']})
+    # Sentence-initial finite clause, including institutional reporting verbs.
+    clause = CLAIM_OPENERS.sub('', sentence)
+    match = _CLAIM_FINITES.search(clause)
+    if not match or match.start() > 135:
+        return out
+    subject = _claim_subject(clause[:match.start()])
+    if not subject:
+        return out
+    verb = match.group('verb').lower()
+    relation = CLAIM_VERB_MAP.get(verb, verb)
+    tail = clean_text(clause[match.end():]).rstrip('.;!? ')
+    tail = re.split(r'\s*;\s*|\s+\b(?:however|whereas|nevertheless)\b\s+', tail, 1, flags=re.I)[0].strip()
+    if len(tail) < 9 or len(tail) > 320:
+        return out
+    aux = clean_text(match.group('aux') or '').lower()
+    negated = bool(re.search(r"\bnot\b|cannot|can't", aux))
+    if re.match(r'^(?:not|never|no longer)\s+', tail, re.I):
+        negated = True
+        tail = re.sub(r'^(?:not|never|no longer)\s+', '', tail, count=1, flags=re.I)
+    conditional = bool(_CLAIM_QUALIFIERS.search(sentence))
+    modal = ('conditional' if conditional else 'qualified' if aux in {'may','might','could','can','would'}
+             else 'required' if aux in {'must','should'} else 'stated')
+    # Named reporting actors are explicit attribution, NOT a claim of truth.
+    reporting = relation in REPORTING_VERBS.values()
+    actor = subject if reporting else 'unattributed'
+    uncertain = any(ch in sentence for ch in '"“”')
+    observation = {'subject': subject, 'relation': relation, 'object': tail,
+                   'negative': negated, 'modal': modal, 'attributed': reporting or uncertain,
+                   'actor': actor if not uncertain else 'uncertain speaker',
+                   'pattern': 'reported finding' if reporting else 'finite assertion',
+                   'qualification': conditional, 'uncertain': uncertain,
+                   'sentence': sentence, 'words': _claim_tokens(tail)}
+    # Avoid duplicate or misleading legacy parses when the finite extractor
+    # identifies a clearer earlier subject and verb in the same sentence.
+    if out and match.start() < 90 and out[0]['relation'] != relation:
+        out = []
+    # Prioritize explicit extractor for identical full claim, but preserve the
+    # reporting actor if the original extraction would have suppressed it.
+    if not any(v['subject'] == subject and v['relation'] == relation and
+               v['object'].lower() == tail.lower() for v in out):
+        out.append(observation)
+    return out[:2]
+
+
+def _claim_topic_overlap(a, b):
+    both = a['words'] & b['words']
+    # Shared anchors must be more specific than frequent institutional fillers.
+    generic = {'agency', 'agencies', 'officials', 'program', 'programs', 'security',
+               'information', 'report', 'reports', 'federal', 'implementation',
+               'practice', 'practices', 'effective', 'effectiveness', 'data', 'review'}
+    return both - generic
+
+
+def _claim_detail(p, claim):
+    return {'pid': p.pid, 'subject': claim['subject'], 'relation': claim['relation'],
+            'object': claim['object'], 'actor': claim['actor'],
+            'modality': claim['modal'], 'negated': claim['negative'],
+            'qualification': claim['qualification'], 'pattern': claim['pattern'],
+            'sentence': claim['sentence']}
 
 
 def _statement_relation(a, b):
@@ -966,77 +1097,123 @@ def _statement_relation(a, b):
 
 
 def statement_first_leads(passages, max_leads=4):
-    """Compare explicit subject-predicate-object observations across the text.
+    """Evidence-led claim comparisons and recurring-subject observations.
 
-    Uses evidence-led groups, not NMF pairings. Different propositions are
-    surfaced only with specific contrast cues or repeated related assertions.
+    No conclusion about truth, temporal changes, attribution agreement, or
+    entailment is inferred. A report of X is never relabeled as X being true.
     """
     by_subject = defaultdict(list)
-    scanned = extracted = ignored_attribution = 0
+    scanned = extracted = attributed = uncertain = 0
+    pattern_counts = Counter()
     for i, p in enumerate(passages):
         if evidence_completeness(p.text) < .55:
             continue
         for sentence in _sentences(p.text):
             scanned += 1
-            observation = _extract_statement(sentence)
-            if not observation:
-                continue
-            extracted += 1
-            if observation['attributed']:
-                ignored_attribution += 1
-                continue
-            by_subject[observation['subject']].append((i, observation))
-    scored = []
-    checked_pairs = 0
+            for obs in _extract_claims(sentence):
+                extracted += 1
+                pattern_counts[obs['pattern']] += 1
+                if obs['attributed']:
+                    attributed += 1
+                if obs['uncertain']:
+                    uncertain += 1
+                    continue
+                by_subject[obs['subject']].append((i, obs))
+    comparisons, repeated = [], []
+    checked = 0
+    seen = set()
     for subject, observations in by_subject.items():
-        if len(observations) < 2 or len(observations) > 80:
+        if len(observations) < 2 or len(observations) > 60:
             continue
         for x, (i, a) in enumerate(observations):
-            for j, b in observations[x + 1:]:
-                if i == j or passages[i].source == passages[j].source and abs(passages[i].ordinal - passages[j].ordinal) < 3:
+            for j, b in observations[x+1:]:
+                if i == j:
                     continue
-                checked_pairs += 1
-                relation, value = _statement_relation(a, b)
-                if not relation:
+                counts_a = set(re.findall(r'\b\d{1,4}\b', a['object']))
+                counts_b = set(re.findall(r'\b\d{1,4}\b', b['object']))
+                shared_terms = _claim_topic_overlap(a, b)
+                scope_comparison = (a['actor'] != 'unattributed' and a['actor'] == b['actor']
+                    and counts_a and counts_b and counts_a != counts_b
+                    and len(shared_terms) >= 2 and a['relation'] != b['relation'])
+                if (passages[i].source == passages[j].source
+                    and abs(passages[i].ordinal-passages[j].ordinal) < 3
+                    and not scope_comparison):
                     continue
-                if _ocr_risk(a['sentence']) or _ocr_risk(b['sentence']):
-                    continue
-                scored.append((value, subject, relation, i, j, a, b))
-    scored.sort(key=lambda v: (-v[0], v[1], v[3], v[4]))
-    results = []
-    used_subjects = set()
-    used_evidence = set()
-    for value, subject, contrast, i, j, a, b in scored:
+                checked += 1
+                diff, strength = _statement_relation(a, b)
+                # Reject global-sentence modal differences unrelated to the
+                # predicate, e.g., an 'if' in a later independent sentence.
+                if (diff and ('conditional' in (a['modal'], b['modal']))
+                        and a['relation'] == b['relation']
+                        and a['negative'] == b['negative']):
+                    marker = re.compile(r'\b(?:if|unless|when|during|only)\b', re.I)
+                    if not (bool(marker.search(a['object'])) != bool(marker.search(b['object']))):
+                        diff = ''
+                if diff:
+                    comparisons.append((strength, 'contrast', subject, diff, i, j, a, b))
+                elif scope_comparison:
+                    numbers = ', '.join(sorted(counts_a | counts_b))
+                    comparisons.append((2.25, 'scope', subject, numbers, i, j, a, b))
+                # Recurring claims can add value even when they do not contradict.
+                # Require both an exact named subject AND a shared nontrivial
+                # object anchor. Do not confuse a reporting actor with a topic.
+                shared = _claim_topic_overlap(a,b)
+                repeated_report = (a['actor'] != 'unattributed' and a['actor'] == b['actor']
+                                   and a['relation'] == b['relation'] and len(shared) >= 1)
+                if (not diff and not scope_comparison and (len(shared) >= 2 or repeated_report) and
+                        (a['relation'] != b['relation'] or a['modal'] != b['modal'] or repeated_report) and
+                        len(a['words']) >= 3 and len(b['words']) >= 3):
+                    candidate = (min(len(shared),4) * .20 + .9,
+                        'context', subject, ', '.join(sorted(shared)[:3]), i,j,a,b)
+                    repeated.append(candidate)
+    comparisons.sort(key=lambda x:(-x[0],x[2],x[4],x[5]))
+    repeated.sort(key=lambda x:(-x[0],x[2],x[4],x[5]))
+    # Prioritize strong literal contrasts, then descriptive same-subject claims.
+    results=[]
+    for score, kind, subject, marker, i, j, a, b in comparisons + repeated:
         if len(results) >= max_leads:
             break
-        if subject in used_subjects or (i, j) in used_evidence:
+        if subject in seen:
             continue
-        used_subjects.add(subject)
-        used_evidence.add((i, j))
+        seen.add(subject)
+        if kind == 'scope':
+            title = f'Compare numerical scopes in reports by "{subject}"'
+            summary = (f'Separate observations attributed to "{subject}" mention different '
+                       f'counts ({marker}) alongside shared institutional vocabulary. '
+                       'Review the cited population definitions; the counts need not '
+                       'refer to the same population or measure.')
+            report_kind = 'Claim scope'
+        elif kind == 'contrast':
+            title = f'Compare assertions about "{subject}"'
+            summary = (f'Two separated passages contain assertions about "{subject}" '
+                f'with {marker}. This is a difference in wording; dates, conditions, '
+                'and reported speakers may explain it.')
+            report_kind = 'Statement comparison'
+        else:
+            title = f'Recurring claims about "{subject}"'
+            summary = (f'Separate passages describe "{subject}" using different '
+                f'relationships or qualifications, with shared object vocabulary: {marker}. '
+                'These are related textual observations, not a demonstrated disagreement '
+                'or causal connection.')
+            report_kind = 'Claim context'
         results.append({
-            'kind': 'Statement comparison',
-            'title': f'Compare assertions about "{subject}"',
-            'summary': (f'Two separated passages make explicitly worded assertions about '
-                        f'"{subject}" with {contrast}. This is an observable difference '
-                        'in wording; context, scope, time, or attribution may explain it.'),
-            'evidence': [i, j], 'source_count': len({passages[i].source, passages[j].source}),
-            'strength': value,
-            'diagnostic': 'Statement-first comparison of subject, relation, object, negation and modality; independent of topic modeling.',
-            'caution': ('Automated extraction is incomplete and English-focused. Opposing words or '
-                        'grammatical polarity do not prove factual contradiction; review source context.'),
-            'statement_details': [
-                {'pid': passages[k].pid, 'subject': item['subject'],
-                 'relation': item['relation'], 'object': item['object'],
-                 'negated': item['negative'], 'modality': item['modal'],
-                 'sentence': item['sentence']}
-                for k, item in ((i, a), (j, b))],
+            'kind':report_kind, 'title':title, 'summary':summary,
+            'evidence':[i,j], 'source_count':len({passages[i].source,passages[j].source}),
+            'strength':score,
+            'diagnostic':'English pattern-based claim extraction; actor, wording, and conditions retained. No semantic entailment verification.',
+            'caution':'Extracted subject/relation boundaries may be incomplete. Reported findings are attributed to their stated actors; neither truth nor contradiction is verified.',
+            'statement_details':[_claim_detail(passages[i],a),_claim_detail(passages[j],b)]
         })
-    stats = {'sentences_scanned': scanned, 'statements_extracted': extracted,
-             'attribution_excluded': ignored_attribution,
-             'subjects_with_multiple_assertions': sum(len(v) >= 2 for v in by_subject.values()),
-             'pairs_compared': checked_pairs, 'contrasts_detected': len(scored),
-             'promoted': len(results)}
-    return results, stats
+    stats = {'sentences_scanned':scanned, 'claims_extracted':extracted,
+             'attributed_claims':attributed, 'speaker_ambiguous':uncertain,
+             'extraction_patterns':dict(pattern_counts),
+             'subjects_with_multiple_assertions':sum(len(v)>=2 for v in by_subject.values()),
+             'pairs_compared':checked,'contrasts_detected':len(comparisons),
+             'related_pairs':len(repeated),'promoted':len(results)}
+    # Alias for stable legacy presentation and any downstream tooling.
+    stats['statements_extracted']=extracted
+    stats['attribution_excluded']=uncertain
+    return results,stats
 
 
 def _evidence_bridge(passages, selected, left, right):
@@ -1563,7 +1740,7 @@ def synthesis_package(analysis):
     not automatically counterevidence or substantive discoveries.
     """
     leads = [f for f in analysis["findings"]
-             if f["kind"] in ("Statement comparison", "Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
+             if f["kind"] in ("Statement comparison", "Claim context", "Claim scope", "Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
     mode = "connections" if leads else "themes"
     if not leads:
         for t, topic in enumerate(analysis["topics"]):
@@ -1967,14 +2144,14 @@ def export_report(analysis):
             "Statistical overlap measures are descriptive; normalized NMF topics are not independent, and lift must not be interpreted as relationship significance.",
             "Statement comparisons, predicate comparisons, and discourse cues are pattern observations, not proven contradictions, causality, or authorial opinions.",
             "Excerpts have conservative OCR/whitespace normalization; source locations may span adjacent input records when sentences were joined.",
-            "Statement-first diagnostics: " + str(analysis["diagnostics"].get("statements", {})), ""]
+            "Attribution-aware claim diagnostics: " + str(analysis["diagnostics"].get("statements", {})), ""]
     for idx, finding in enumerate(analysis["findings"], 1):
         rows += [f"## {idx}. {finding['title']} ({finding['kind']})", "", finding["summary"],
                  "", finding.get("diagnostic", ""),
                  "", f"Caution: {finding['caution']}", ""]
         if finding.get("statement_details"):
             for detail in finding["statement_details"]:
-                rows += [f"Statement in evidence [{detail['pid']}]: subject={detail['subject']}; relation={detail['relation']}; object={detail['object']}; modality={detail['modality']}; negated={detail['negated']}",
+                rows += [f"Claim in evidence [{detail['pid']}]: subject={detail['subject']}; relation={detail['relation']}; object={detail['object']}; actor={detail.get('actor', 'unattributed')}; modality={detail['modality']}; negated={detail['negated']}; contextual qualifier={detail.get('qualification', False)}",
                          "Observed sentence: " + detail["sentence"], ""]
         if finding.get("predicate_details"):
             for detail in finding["predicate_details"]:
@@ -2116,7 +2293,7 @@ def main():
         st.write(f"Cross-context framing leads: {sum(f['kind'] == 'Different framing' for f in analysis['findings'])}")
         st.write(f"Discourse-cue leads: {sum(f['kind'] == 'Discourse cue' for f in analysis['findings'])}")
         statement_stats = analysis["diagnostics"].get("statements", {})
-        st.write(f"Statement-first diagnostics: {statement_stats.get('statements_extracted', 0)} explicit statements; {statement_stats.get('subjects_with_multiple_assertions', 0)} recurring subjects; {statement_stats.get('pairs_compared', 0)} pairs checked; {statement_stats.get('contrasts_detected', 0)} contrasted pairs; {statement_stats.get('promoted', 0)} promoted leads. Attribution exclusions: {statement_stats.get('attribution_excluded', 0)}.")
+        st.write(f"Claim diagnostics: {statement_stats.get('claims_extracted', 0)} extracted claims; {statement_stats.get('attributed_claims', 0)} attributed observations; {statement_stats.get('subjects_with_multiple_assertions', 0)} recurring subjects; {statement_stats.get('pairs_compared', 0)} pairs checked; {statement_stats.get('contrasts_detected', 0)} contrasts; {statement_stats.get('related_pairs', 0)} context pairs; {statement_stats.get('promoted', 0)} promoted leads. Ambiguous speaker flags: {statement_stats.get('speaker_ambiguous', 0)}.")
         predicate_stats = analysis["diagnostics"].get("predicate", {})
         st.write(f"Predicate observations scanned: {predicate_stats.get('observations', 0)}; candidate comparisons: {predicate_stats.get('candidate_pairs', 0)}; promoted leads: {predicate_stats.get('promoted', 0)}")
         st.caption("*Expected overlap and lift assume independent topic activations. Normalized NMF topics are not independent. These columns explain the prior v4.3 screening behavior; they are **not** significance tests or proof of a relationship.")
@@ -2189,7 +2366,7 @@ def main():
                     st.caption(finding["diagnostic"])
                 st.caption(f"Evidence from {finding['source_count']} source(s). {finding['caution']}")
                 for detail in finding.get("statement_details", []):
-                    st.caption(f"Observed statement [{detail['pid']}]: {detail['subject']} / {detail['relation']} / {detail['object']} ({detail['modality']}; {'negated' if detail['negated'] else 'affirmative'})")
+                    st.caption(f"Claim [{detail['pid']}]: {detail['subject']} / {detail['relation']} / {detail['object']} (actor: {detail.get('actor', 'unattributed')}; {detail['modality']}; {'negated' if detail['negated'] else 'affirmative'})")
                     st.text(detail['sentence'])
                 for detail in finding.get("predicate_details", []):
                     st.caption(f"Observed assertion in evidence [{detail['pid']}]: "
