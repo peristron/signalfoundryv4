@@ -20,7 +20,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.5.6"
+APP_VERSION = "4.5.7"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -32,7 +32,15 @@ PROFILES = {
     "Interviews & Conversations": "Emphasize participant perspectives, agreement, disagreement, and unresolved questions.",
     "News & Public Discourse": "Emphasize framing, competing narratives, claims, and shifts across sources.",
 }
-STOP = set(ENGLISH_STOP_WORDS) | {"would", "could", "also", "said", "says", "just", "really", "like", "yeah", "okay", "thing", "things"}
+# Filter common narrative fillers from theme labels without erasing domain-specific verbs.
+# Modal cues are still inspected in the original passage text for framing analysis.
+NARRATIVE_STOP = {
+    "would", "could", "also", "said", "says", "just", "really", "like", "yeah",
+    "okay", "thing", "things", "came", "saw", "went", "looked", "took",
+    "come", "gone", "began", "told", "asked", "know", "knew", "thought",
+    "think", "got", "having", "seen", "seeing", "presently",
+}
+STOP = set(ENGLISH_STOP_WORDS) | NARRATIVE_STOP
 WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z'-]{2,}")
 
 @dataclass
@@ -436,49 +444,53 @@ _FRAMING_CUES = {
 
 
 def _framing_occurrence(text, term):
-    """Find a sentence containing an exact shared phrase and a framing cue."""
+    """Return a framing cue and its complete anchor sentence, not a semantic verdict."""
     token = re.compile(r"(?<!\w)" + re.escape(term) + r"(?!\w)", re.I)
     for sentence in _sentences(text):
         anchor = token.search(sentence)
         if not anchor:
             continue
-        # Locality matters: a hedge in a different paragraph is not evidence
-        # that the identified concept itself was qualified.
         clipped = clean_text(sentence)
         if len(clipped) < 45 or len(clipped) > 900:
             continue
         cues = [(kind, match.group(0)) for kind, pat in _FRAMING_CUES.items()
                 for match in pat.finditer(clipped)
                 if min(abs(match.start()-anchor.end()), abs(anchor.start()-match.end())) < 115]
-        for kind, cue in cues:
-            return kind, cue, clipped[:260]
+        if cues:
+            kind, cue = cues[0]
+            return kind, cue, clipped
     return None
 
 
-def cross_context_leads(passages, X, vec, max_leads=2):
-    """Find observable shifts in the *framing* of recurring, specific concepts.
+def _framing_context(sentence, term):
+    """Set of lexical context terms excluding the anchor and all cue words.
 
-    No external model or dictionary: phrases come from this corpus; contrasting
-    cue words and their shared anchor must occur within the same sentence.
-    Findings remain prompts to inspect evidence, never detected contradictions.
+    This is deliberately conservative: overlapping anchor phrases are not proof
+    that two sentences are about the same proposition.
+    """
+    without_anchor = re.sub(r"(?<!\w)" + re.escape(term) + r"(?!\w)",
+                            " ", sentence.lower(), flags=re.I)
+    for cue_re in _FRAMING_CUES.values():
+        without_anchor = cue_re.sub(" ", without_anchor)
+    return {word for word in tokens(without_anchor) if len(word) >= 4}
+
+
+def cross_context_leads(passages, X, vec, max_leads=2):
+    """Conservatively screen contrasting lexical framing of the same phrase.
+
+    Require corroborating sentence-local context. Never reward lexical
+    dissimilarity, and never treat a cue contrast as a contradicted proposition.
     """
     if len(passages) < 10:
         return []
     terms = vec.get_feature_names_out()
     sparse = X.tocsc()
-    document_counts = np.diff(sparse.indptr)
+    df = np.diff(sparse.indptr)
     n = len(passages)
-    # Exclude terms appearing everywhere and extremely rare terms. Two-word
-    # phrases take precedence when they have enough independent appearances.
-    eligible = np.flatnonzero((document_counts >= max(4, int(.012 * n))) &
-                              (document_counts <= max(7, int(.28 * n))))
-    if not len(eligible):
-        return []
-    # Filename/title words are often ubiquitous identifiers, not meaningful
-    # cross-context concepts (e.g. report names repeated in page headers).
+    eligible = np.flatnonzero((df >= max(4, int(.012 * n))) &
+                              (df <= max(7, int(.28 * n))))
     document_titles = {token for passage in passages
                        for token in tokens(Path(passage.source).stem) if len(token) >= 5}
-    # Limit work to salient corpus-specific terms, not every bigram in a book.
     term_mass = np.asarray(X.sum(axis=0)).ravel()
     ranked_terms = sorted(eligible, key=lambda j: (-(term_mass[j] *
                    (1.12 if " " in terms[j] else 1.0)), str(terms[j])))[:115]
@@ -492,19 +504,17 @@ def cross_context_leads(passages, X, vec, max_leads=2):
         buckets = {"assertive": [], "qualified": []}
         for idx in indices:
             i = int(idx)
-            if evidence_completeness(passages[i].text) < .55:
+            if evidence_completeness(passages[i].text) < .55 or _ocr_risk(passages[i].text):
                 continue
-            detected = _framing_occurrence(passages[i].text, phrase)
-            if detected:
-                kind, cue, snippet = detected
-                buckets[kind].append((i, cue, snippet))
+            found = _framing_occurrence(passages[i].text, phrase)
+            if found:
+                kind, cue, sentence = found
+                buckets[kind].append((i, cue, sentence, _framing_context(sentence, phrase)))
         if min(map(len, buckets.values())) < 2:
             continue
-        # Prefer passages far apart, with intact quoted sentences and distinct
-        # vocabulary, so two adjoining passages do not impersonate a pattern.
         choices = []
-        for a in buckets['assertive'][:32]:
-            for b in buckets['qualified'][:32]:
+        for a in buckets["assertive"][:32]:
+            for b in buckets["qualified"][:32]:
                 i, j = a[0], b[0]
                 if i == j:
                     continue
@@ -512,51 +522,71 @@ def cross_context_leads(passages, X, vec, max_leads=2):
                 if x.source == y.source and abs(x.ordinal-y.ordinal) < 5:
                     continue
                 sim = float(X[i].multiply(X[j]).sum())
-                if sim > .90:
+                if not .10 <= sim <= .85:
                     continue
-                spread = min(abs(x.ordinal-y.ordinal)/max(1, n), .30) if x.source == y.source else .30
+                shared = a[3] & b[3]
+                # Coherent sentence-level context is essential. Full-passage
+                # similarity alone is insufficient because the target phrase
+                # can account for much of the apparent overlap.
+                if len(shared) < 2:
+                    continue
+                spread = (min(abs(x.ordinal-y.ordinal)/max(1, n), .30)
+                          if x.source == y.source else .30)
                 quality = evidence_completeness(x.text) + evidence_completeness(y.text)
-                score = .45 * quality + .35 * spread + .18 * (1-sim)
-                choices.append((score, i, j, a, b))
+                score = (.35 * quality + .20 * spread + .25 * sim +
+                         .12 * min(len(shared), 4))
+                choices.append((score, i, j, a, b, sorted(shared)))
         if not choices:
             continue
-        score, i, j, a, b = max(choices, key=lambda t: (t[0], -t[1], -t[2]))
-        # Favor phrases which appear in several passages, not a lone pairing.
-        support = min(len(buckets['assertive']), len(buckets['qualified']))
-        specificity = 1.10 if ' ' in phrase else 1.0
-        result_score = (score * math.log1p(min(support, 8)) * specificity *
-                        (1 + .06 * math.log1p(document_counts[col])))
-        results.append((result_score, phrase, a, b, [i, j], support))
+        score, i, j, a, b, shared = max(choices, key=lambda t: (t[0], -t[1], -t[2]))
+        support = min(len(buckets["assertive"]), len(buckets["qualified"]))
+        result_score = score * math.log1p(min(support, 8)) * (1 + .06 * math.log1p(df[col]))
+        results.append((result_score, phrase, a, b, [i, j], support, shared))
     results.sort(key=lambda item: (-item[0], item[1]))
     leads, used_indices, used_terms = [], set(), []
-    for score, phrase, assertive, qualified, ids, support in results:
+    for score, phrase, a, b, ids, support, shared in results:
         if len(leads) >= max_leads:
             break
-        if set(ids) & used_indices:
-            continue
-        if any(phrase in old or old in phrase for old in used_terms):
+        if set(ids) & used_indices or any(phrase in old or old in phrase for old in used_terms):
             continue
         used_indices.update(ids)
         used_terms.append(phrase)
-        a_cue, q_cue = assertive[1], qualified[1]
+        a_cue, q_cue = a[1], b[1]
+        context = ", ".join(shared[:4])
         leads.append({
-            'kind': 'Different framing',
-            'title': 'Different framing of: ' + phrase,
-            'summary': (f'The expression "{phrase}" appears in separated passages with '
-                        f'different language cues: "{a_cue}" in one and "{q_cue}" in another. '
-                        'Compare the passages to see whether this reflects a qualification, '
-                        'a change in perspective, or unrelated uses of the same expression.'),
-            'evidence': ids,
-            'source_count': len({passages[i].source for i in ids}),
-            'strength': float(score),
-            'diagnostic': (f'Computational screening: {support} or more candidate uses '
-                           'in each cue category. Both cue words occur in sentences '
-                           'containing the shared expression; no semantic contradiction test was performed.'),
-            'caution': ('Framing markers are lexical clues, not proof of opposing claims, '
-                        'authorial intent, causal effects, or change over time.'),
-            'framing_phrase': phrase,
+            "kind": "Different framing",
+            "title": f'Compare framing of "{phrase}"',
+            "summary": (f'The phrase "{phrase}" occurs in two separated passages with '
+                        f'different language cues ("{a_cue}" and "{q_cue}") and '
+                        f'shared local vocabulary ({context}). Compare the actual '
+                        'propositions to determine whether this is a meaningful '
+                        'qualification or merely different uses of the phrase.'),
+            "evidence": ids,
+            "source_count": len({passages[i].source for i in ids}),
+            "strength": float(score),
+            "diagnostic": (f'{support} or more candidate occurrences per cue class; '
+                           f'{len(shared)} contextual terms shared in the selected '
+                           'anchor sentences. No semantic contradiction test was performed.'),
+            "caution": ('Different modal cues and overlapping local vocabulary do '
+                        'not prove comparable claims, contradictions, or changes in position.'),
+            "framing_phrase": phrase,
         })
     return leads
+
+
+def _evidence_bridge(passages, selected, left, right):
+    """An observable recurring word in distinct selected passages, if any.
+
+    Do not turn a frequent word into a purported semantic bridge.
+    """
+    excluded = {part for topic in (left, right) for term in topic["terms"][:5]
+                for part in term.split()}
+    occurrence = Counter()
+    for idx in selected:
+        occurrence.update({w for w in tokens(passages[idx].text)
+                           if len(w) >= 5 and w not in excluded})
+    terms = [(freq, word) for word, freq in occurrence.items() if freq >= 2]
+    return sorted(terms, key=lambda item: (-item[0], item[1]))[0][1] if terms else ""
 
 
 def build_analysis(passages, profile):
@@ -668,20 +698,24 @@ def build_analysis(passages, profile):
         used_topics[b] += 1
         pair["decision"] = "Selected"
         left, right = topics[a], topics[b]
-        label_a = ", ".join(left["terms"][:2])
-        label_b = ", ".join(right["terms"][:2])
+        label_a = left["name"]
+        label_b = right["name"]
+        bridge = _evidence_bridge(passages, selected, left, right)
         n = len(pair["eligible"])
-        summary = (f"These themes are both represented in {n} substantive passages "
-                   f"across {pair['regions']} separated stretch(es) of source text. "
-                   "Examine the excerpts to determine whether they express a shared "
-                   "argument, dependency, contrast, or merely overlapping subject matter.")
+        bridge_note = (f" A recurring word in the selected evidence is '{bridge}'; "
+                       "this is a lexical observation, not a verified conceptual bridge."
+                       if bridge else "")
+        summary = (f"The two topic vocabularies appear together in {n} substantive passages "
+                   f"across {pair['regions']} separated source stretch(es)."
+                   + bridge_note + " Inspect the excerpts to determine whether they "
+                   "express a meaningful relationship or simply overlapping subject matter.")
         diagnostic = (f"Screening: {pair['sentence_matches']} of {len(selected)} evidence passages "
                       f"contain both topic vocabularies in the same sentence; "
                       f"{pair['overlap']} mixed-topic passages; "
                       f"{pair['A']} / {pair['B']} passages activate each topic independently. "
                       f"Exploratory lift {pair['lift']:.2f} (independence baseline "
                       f"{pair['expected']:.1f}); NOT a significance or confidence score.")
-        findings.append({"kind": "Evidence connection", "title": f"Explore: {label_a} / {label_b}",
+        findings.append({"kind": "Evidence connection", "title": f"Topic overlap: {label_a} / {label_b}",
                          "summary": summary, "evidence": selected,
                          "source_count": pair["source_count"], "strength": pair["score"],
                          "cooccurrences": pair["overlap"], "diagnostic": diagnostic,
@@ -1288,12 +1322,12 @@ def _audit_synthesis(accepted, package, client, provider, model):
             if claim_verdict not in ("supported", "qualified", "unsupported") or not claim_text:
                 raise AIResponseError("Evidence audit returned an invalid claim verdict.")
             checked_claims.append({"claim": claim_text, "verdict": claim_verdict,
-                                   "reason": _safe_ai_text(claim.get("reason"), 300)})
+                                   "reason": _safe_ai_text(claim.get("reason"), 1200)})
         if any(c["verdict"] == "unsupported" for c in checked_claims):
             verdict = "unsupported"  # claim-level failures override an approving summary
         elif verdict == "supported" and any(c["verdict"] == "qualified" for c in checked_claims):
             verdict = "qualified"
-        by_idx[idx] = {"verdict": verdict, "reason": _safe_ai_text(row.get("reason"), 420),
+        by_idx[idx] = {"verdict": verdict, "reason": _safe_ai_text(row.get("reason"), 2000),
                        "claims": checked_claims}
     if len(by_idx) != len(accepted):
         raise AIResponseError("Evidence audit did not assess all candidates.")
@@ -1424,6 +1458,7 @@ def interpreted_report(analysis, interpretations):
     if not interpretations:
         return text
     extra = ["# Optional AI synthesis", "",
+             f"Version: {APP_VERSION}; accepted AI insights: {len(interpretations)}", "",
              "Interpretations are generated hypotheses, not verified conclusions. "
              "Quoted spans were checked against the transmitted excerpts; "
              "this does not prove the proposed reasoning. The model examined "
