@@ -6,6 +6,8 @@ import io
 import json
 import math
 import re
+import zipfile
+from xml.etree import ElementTree as ET
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +22,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.7.1"
+APP_VERSION = "4.7.2"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -74,7 +76,16 @@ def fingerprint(text):
 
 
 def decode_bytes(blob):
-    for enc in ("utf-8-sig", "utf-16", "cp1252", "latin-1"):
+    """Decode Unicode when identified; never guess UTF-16 for legacy 8-bit text.
+
+    BOM-less UTF-16 is ambiguous with cp1252, so callers must supply a BOM
+    or convert it to UTF-8 first. This avoids silent corrupt text discovery.
+    """
+    if blob.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return blob.decode("utf-16")
+    if blob.startswith(b"\xef\xbb\xbf"):
+        return blob.decode("utf-8-sig")
+    for enc in ("utf-8", "cp1252", "latin-1"):
         try:
             return blob.decode(enc)
         except UnicodeError:
@@ -254,6 +265,34 @@ def parse_file(filename, blob):
             raw = re.sub(r"(?m)^\s*(?:WEBVTT|\d+|\d\d:\d\d:\d\d[.,]\d+\s+-->.*)$", "", raw)
         for idx, para in enumerate(re.split(r"\n\s*\n", raw), 1):
             yield f"paragraph {idx}", para
+    elif ext == ".docx":
+        # DOCX is a ZIP of WordprocessingML. Extract ordinary paragraph/table
+        # text without requiring another dependency or executing embedded code.
+        ns = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+        try:
+            with zipfile.ZipFile(io.BytesIO(blob)) as docx:
+                xml_bytes = docx.read('word/document.xml')
+            root = ET.fromstring(xml_bytes)
+        except (zipfile.BadZipFile, KeyError, ET.ParseError) as exc:
+            raise ValueError('Invalid or unreadable DOCX document') from exc
+        body = root.find(f'.//{ns}body')
+        if body is not None:
+            for number, block in enumerate(body, 1):
+                if block.tag == f'{ns}p':
+                    val = ''.join(t.text or '' for t in block.iter(f'{ns}t'))
+                elif block.tag == f'{ns}tbl':
+                    rows = []
+                    for row in block.iter(f'{ns}tr'):
+                        cells = []
+                        for cell in row.findall(f'{ns}tc'):
+                            cells.append(' '.join(''.join(t.text or '' for t in para.iter(f'{ns}t'))
+                                                  for para in cell.iter(f'{ns}p')))
+                        rows.append(' | '.join(cells))
+                    val = '\n'.join(rows)
+                else:
+                    continue
+                if val.strip():
+                    yield f'block {number}', val
     elif ext == ".pdf":
         reader = PdfReader(io.BytesIO(blob))
         if len(reader.pages) > 500:
@@ -435,279 +474,8 @@ def _select_pair_evidence(eligible, norm_w, a, b, X, passages, topic_a, topic_b,
     return picked
 
 
-# These are observable *language cues*, not semantic truth labels. In particular,
-# presence of a hedge does not refute a statement and certainty does not verify it.
-_FRAMING_CUES = {
-    "assertive": re.compile(r"\b(?:must|always|never|certainly|undoubtedly|inevitably|impossible|cannot|required|essential)\b", re.I),
-    "qualified": re.compile(r"\b(?:perhaps|possibly|may|might|seems?|apparently|however|although|nevertheless|uncertain|doubtful|not necessarily|could)\b", re.I),
-}
-
-
-def _framing_occurrence(text, term):
-    """Return a framing cue and its complete anchor sentence, not a semantic verdict."""
-    token = re.compile(r"(?<!\w)" + re.escape(term) + r"(?!\w)", re.I)
-    for sentence in _sentences(text):
-        anchor = token.search(sentence)
-        if not anchor:
-            continue
-        clipped = clean_text(sentence)
-        if len(clipped) < 45 or len(clipped) > 900:
-            continue
-        cues = [(kind, match.group(0)) for kind, pat in _FRAMING_CUES.items()
-                for match in pat.finditer(clipped)
-                if min(abs(match.start()-anchor.end()), abs(anchor.start()-match.end())) < 115]
-        if cues:
-            kind, cue = cues[0]
-            return kind, cue, clipped
-    return None
-
-
-def _framing_context(sentence, term):
-    """Set of lexical context terms excluding the anchor and all cue words.
-
-    This is deliberately conservative: overlapping anchor phrases are not proof
-    that two sentences are about the same proposition.
-    """
-    without_anchor = re.sub(r"(?<!\w)" + re.escape(term) + r"(?!\w)",
-                            " ", sentence.lower(), flags=re.I)
-    for cue_re in _FRAMING_CUES.values():
-        without_anchor = cue_re.sub(" ", without_anchor)
-    return {word for word in tokens(without_anchor) if len(word) >= 4}
-
-
-def cross_context_leads(passages, X, vec, max_leads=2):
-    """Conservatively screen contrasting lexical framing of the same phrase.
-
-    Require corroborating sentence-local context. Never reward lexical
-    dissimilarity, and never treat a cue contrast as a contradicted proposition.
-    """
-    if len(passages) < 10:
-        return []
-    terms = vec.get_feature_names_out()
-    sparse = X.tocsc()
-    df = np.diff(sparse.indptr)
-    n = len(passages)
-    eligible = np.flatnonzero((df >= max(4, int(.012 * n))) &
-                              (df <= max(7, int(.28 * n))))
-    document_titles = {token for passage in passages
-                       for token in tokens(Path(passage.source).stem) if len(token) >= 5}
-    term_mass = np.asarray(X.sum(axis=0)).ravel()
-    ranked_terms = sorted(eligible, key=lambda j: (-(term_mass[j] *
-                   (1.12 if " " in terms[j] else 1.0)), str(terms[j])))[:115]
-    results = []
-    for col in ranked_terms:
-        phrase = str(terms[col])
-        if (" " not in phrase or len(phrase) < 7 or phrase in document_titles or
-                any(len(t) < 3 for t in phrase.split())):
-            continue
-        indices = sparse.indices[sparse.indptr[col]:sparse.indptr[col + 1]]
-        buckets = {"assertive": [], "qualified": []}
-        for idx in indices:
-            i = int(idx)
-            if evidence_completeness(passages[i].text) < .55 or _ocr_risk(passages[i].text):
-                continue
-            found = _framing_occurrence(passages[i].text, phrase)
-            if found:
-                kind, cue, sentence = found
-                buckets[kind].append((i, cue, sentence, _framing_context(sentence, phrase)))
-        if min(map(len, buckets.values())) < 2:
-            continue
-        choices = []
-        for a in buckets["assertive"][:32]:
-            for b in buckets["qualified"][:32]:
-                i, j = a[0], b[0]
-                if i == j:
-                    continue
-                x, y = passages[i], passages[j]
-                if x.source == y.source and abs(x.ordinal-y.ordinal) < 5:
-                    continue
-                sim = float(X[i].multiply(X[j]).sum())
-                if not .10 <= sim <= .85:
-                    continue
-                shared = a[3] & b[3]
-                # Coherent sentence-level context is essential. Full-passage
-                # similarity alone is insufficient because the target phrase
-                # can account for much of the apparent overlap.
-                if len(shared) < 2:
-                    continue
-                spread = (min(abs(x.ordinal-y.ordinal)/max(1, n), .30)
-                          if x.source == y.source else .30)
-                quality = evidence_completeness(x.text) + evidence_completeness(y.text)
-                score = (.35 * quality + .20 * spread + .25 * sim +
-                         .12 * min(len(shared), 4))
-                choices.append((score, i, j, a, b, sorted(shared)))
-        if not choices:
-            continue
-        score, i, j, a, b, shared = max(choices, key=lambda t: (t[0], -t[1], -t[2]))
-        support = min(len(buckets["assertive"]), len(buckets["qualified"]))
-        result_score = score * math.log1p(min(support, 8)) * (1 + .06 * math.log1p(df[col]))
-        results.append((result_score, phrase, a, b, [i, j], support, shared))
-    results.sort(key=lambda item: (-item[0], item[1]))
-    leads, used_indices, used_terms = [], set(), []
-    for score, phrase, a, b, ids, support, shared in results:
-        if len(leads) >= max_leads:
-            break
-        if set(ids) & used_indices or any(phrase in old or old in phrase for old in used_terms):
-            continue
-        used_indices.update(ids)
-        used_terms.append(phrase)
-        a_cue, q_cue = a[1], b[1]
-        context = ", ".join(shared[:4])
-        leads.append({
-            "kind": "Different framing",
-            "title": f'Compare framing of "{phrase}"',
-            "summary": (f'The phrase "{phrase}" occurs in two separated passages with '
-                        f'different language cues ("{a_cue}" and "{q_cue}") and '
-                        f'shared local vocabulary ({context}). Compare the actual '
-                        'propositions to determine whether this is a meaningful '
-                        'qualification or merely different uses of the phrase.'),
-            "evidence": ids,
-            "source_count": len({passages[i].source for i in ids}),
-            "strength": float(score),
-            "diagnostic": (f'{support} or more candidate occurrences per cue class; '
-                           f'{len(shared)} contextual terms shared in the selected '
-                           'anchor sentences. No semantic contradiction test was performed.'),
-            "caution": ('Different modal cues and overlapping local vocabulary do '
-                        'not prove comparable claims, contradictions, or changes in position.'),
-            "framing_phrase": phrase,
-        })
-    return leads
-
-
-
-# Discourse connectives are observable rhetorical cues, not proof of a causal,
-# adversarial, or conditional relationship. Match at clause level, not across
-# arbitrarily distant sentences. No new NLP model or dependency is needed.
-_DISCOURSE_CUES = {
-    "contrast": re.compile(r"\b(?:however|whereas|although|nevertheless|nonetheless|on the contrary|in contrast)\b", re.I),
-    "explanation": re.compile(r"\b(?:because|therefore|consequently|thus|hence|as a result|results? in|leads? to|depends? on|owing to|due to)\b", re.I),
-    "condition": re.compile(r"\b(?:if|unless|provided that|only if|in the event that)\b", re.I),
-}
-_DISCOURSE_AMBIGUOUS = re.compile(r"\b(?:said|asked|replied|claimed|argued|according to|reportedly|alleged)\b", re.I)
-_DISCOURSE_NEGATION = re.compile(r"\b(?:not|never|no|neither|nor|without|doesn't|didn't|cannot|can't)\b", re.I)
-
-
-def _discourse_clause_observations(sentence, terms_a, terms_b):
-    """Return tightly anchored observations of two topic vocabularies around a cue.
-
-    This deliberately does not attempt to resolve grammatical arguments,
-    attribution or negation. Text in quotation marks is treated as ambiguous.
-    """
-    if not 48 <= len(sentence) <= 650:
-        return []
-    found = []
-    for kind, pattern in _DISCOURSE_CUES.items():
-        for m in pattern.finditer(sentence):
-            left, right = sentence[:m.start()].strip(), sentence[m.end():].strip()
-            if len(left) < 14 or len(right) < 14:
-                continue
-            # The connective must lie between anchored topic vocabulary,
-            # rather than merely co-occurring somewhere in the passage.
-            ab = _anchored_terms(left, terms_a) and _anchored_terms(right, terms_b)
-            ba = _anchored_terms(left, terms_b) and _anchored_terms(right, terms_a)
-            if not (ab or ba):
-                continue
-            # Require nontrivial content on both sides, without mistaking
-            # connective proximity for verified semantic argument roles.
-            if len(tokens(left)) < 3 or len(tokens(right)) < 3:
-                continue
-            # Flag uncertain speech/negation, and avoid promoting a passage
-            # with both unless another cleaner piece of evidence exists.
-            ambiguous = bool(_DISCOURSE_AMBIGUOUS.search(sentence)) or bool(re.search(r'["“”]', sentence))
-            negated = bool(_DISCOURSE_NEGATION.search(sentence))
-            found.append({"type": kind, "cue": m.group(0), "sentence": sentence,
-                          "direction": "A to B" if ab else "B to A",
-                          "ambiguous": ambiguous, "negated": negated})
-    return found
-
-
-def discourse_leads(passages, topics, pairs, max_leads=2):
-    """Find repeated, evidence-linked connective patterns within topic pairs.
-
-    This is a screening step, not rhetorical parsing or logical entailment.
-    Repeat observations must occur in separated source stretches and contain
-    at least one clean, nonquoted, nonnegated example.
-    """
-    ranked = []
-    for pair in pairs:
-        if pair["duplicate_terms"] or len(pair["eligible"]) < 4:
-            continue
-        a, b = pair["a"], pair["b"]
-        # Limit anchors to distinctive topic terms, reducing accidental matches.
-        terms_a, terms_b = topics[a]["terms"][:5], topics[b]["terms"][:5]
-        by_type = defaultdict(list)
-        for idx in pair["eligible"]:
-            passage = passages[idx]
-            if evidence_completeness(passage.text) < .65 or _ocr_risk(passage.text):
-                continue
-            for sentence in _sentences(passage.text):
-                for obs in _discourse_clause_observations(sentence, terms_a, terms_b):
-                    by_type[obs["type"]].append((idx, obs))
-        for kind, matches in by_type.items():
-            unique = {}
-            for idx, obs in matches:
-                previous = unique.get(idx)
-                if previous is None or (previous["ambiguous"] or previous["negated"]) and not (obs["ambiguous"] or obs["negated"]):
-                    unique[idx] = obs
-            if len(unique) < 2:
-                continue
-            clean = [(i, o) for i, o in unique.items() if not o["ambiguous"] and not o["negated"]]
-            if len(clean) < 2:
-                continue
-            selected = []
-            for i, obs in sorted(clean, key=lambda x: x[0]) + sorted(unique.items()):
-                if i in selected:
-                    continue
-                if any(unique[j]["sentence"] == obs["sentence"] for j in selected):
-                    continue
-                if any(passages[i].source == passages[j].source and
-                       abs(passages[i].ordinal - passages[j].ordinal) < 4 for j in selected):
-                    continue
-                selected.append(i)
-                if len(selected) == 3:
-                    break
-            if len(selected) < 2:
-                continue
-            types = Counter(o["direction"] for o in unique.values())
-            score = math.log1p(len(unique)) + .14 * len(selected) + .12 * len(clean)
-            ranked.append((score, kind, pair, selected, unique, types))
-    ranked.sort(key=lambda x: (-x[0], x[1], x[2]["a"], x[2]["b"]))
-    results = []
-    used_pairs = set()
-    for score, kind, pair, selected, observations, directions in ranked:
-        if len(results) >= max_leads:
-            break
-        key = (pair["a"], pair["b"])
-        if key in used_pairs:
-            continue
-        used_pairs.add(key)
-        left_name = topics[pair["a"]]["name"]
-        right_name = topics[pair["b"]]["name"]
-        cues = ", ".join(sorted({observations[i]["cue"].lower() for i in selected}))
-        label = {"contrast": "contrast", "explanation": "explanatory", "condition": "conditional"}[kind]
-        results.append({
-            "kind": "Discourse cue",
-            "title": f"{label.capitalize()} language linking {left_name} / {right_name}",
-            "summary": (f"In {len(observations)} passages, vocabulary from these two themes appears "
-                        f"on opposite sides of an observed {label} connective. Selected cue(s): {cues}. "
-                        "Inspect the quoted sentences to determine whether the concepts themselves "
-                        "are meaningfully related; the lexical cue alone does not establish this."),
-            "evidence": selected,
-            "topic_pair": [pair["a"], pair["b"]],
-            "source_count": len({passages[i].source for i in selected}),
-            "strength": score,
-            "diagnostic": (f"{len(observations)} candidate passages, {len(selected)} separated evidence "
-                           f"passages; {sum(not o['ambiguous'] and not o['negated'] for o in observations.values())} "
-                           "without detected quotation/speaker or negation flags. "
-                           "Connectives are sentence-local; grammatical argument roles are not verified."),
-            "caution": ("Lexical discourse cues do not prove causality, contradiction, dependence, "
-                        "speaker attribution or an author's position. Check the original context."),
-            "discourse_details": [{"pid": passages[i].pid, "cue": observations[i]["cue"],
-                                   "sentence": observations[i]["sentence"],
-                                   "speaker_warning": observations[i]["ambiguous"],
-                                   "negation_warning": observations[i]["negated"]} for i in selected]
-        })
-    return results
+# Legacy lexical framing/discourse scanners were not called by build_analysis.
+# Removed in v4.7.2 to avoid maintaining misleading unused detectors.
 
 # Lightweight, conservative subject/predicate observations. This intentionally
 # handles only explicit English patterns, not arbitrary grammatical claims.
@@ -1447,6 +1215,38 @@ def _reported_quantities(obj):
     return result
 
 
+_COUNTED_UNITS = {
+    'agency', 'agencies', 'system', 'systems', 'program', 'programs',
+    'office', 'offices', 'user', 'users', 'employee', 'employees',
+    'course', 'courses', 'student', 'students', 'school', 'schools',
+    'organization', 'organizations', 'institution', 'institutions',
+    'client', 'clients', 'report', 'reports', 'case', 'cases',
+    'respondent', 'respondents', 'participant', 'participants',
+    'site', 'sites', 'record', 'records', 'project', 'projects',
+    'control', 'controls', 'department', 'departments',
+}
+
+
+def _quantity_units(text, quantities):
+    """Infer only explicit counted noun types; reject unlabeled numbers.
+
+    Allows bounded adjectival / statutory qualification before the counted
+    noun but never treats a named act's year as a quantity.
+    """
+    result = set()
+    for m in re.finditer(r'\b\d{1,3}(?:,\d{3})+\b|\b\d{1,6}\b', text):
+        if m.group() not in quantities:
+            continue
+        suffix = text[m.end():m.end()+95].lower()
+        for noun in re.findall(r'\b[a-z]{3,18}\b', suffix):
+            if noun in _COUNTED_UNITS:
+                stem = noun[:-3] + 'y' if noun.endswith('ies') else (
+                    noun[:-1] if noun.endswith('s') else noun)
+                result.add(stem)
+                break
+    return result
+
+
 def _claim_conditions_differ(a, b):
     ca, cb = a.get('context', {}), b.get('context', {})
     if ca.get('direct_condition') != cb.get('direct_condition'):
@@ -1468,9 +1268,42 @@ def _claim_detail(p, claim):
             'sentence': claim['sentence']}
 
 
+# Bounded descriptive opposites. Do not invert the grammatical polarity of
+# unrelated words in a longer object; that would manufacture contradictions.
+_DESCRIPTIVE_NEGATIVE = {
+    'unreliable': 'reliable', 'unavailable': 'available',
+    'ineffective': 'effective', 'unsafe': 'safe',
+    'unstable': 'stable', 'impossible': 'possible',
+}
+_DESCRIPTIVE_POSITIVE = set(_DESCRIPTIVE_NEGATIVE.values())
+
+
+def _descriptor_polarity(claim):
+    """Return a shared descriptive adjective and its positive/negative sense.
+
+    Only use unambiguous single-descriptor predicates. A negated complex
+    clause (e.g. 'not reliable during incidents') still needs the source.
+    """
+    words = set(claim['words'])
+    options = words & (_DESCRIPTIVE_POSITIVE | set(_DESCRIPTIVE_NEGATIVE))
+    if len(options) != 1:
+        return None
+    adjective = next(iter(options))
+    base = _DESCRIPTIVE_NEGATIVE.get(adjective, adjective)
+    negative = bool(claim['negative']) ^ (adjective in _DESCRIPTIVE_NEGATIVE)
+    return (base, negative)
+
+
 def _statement_relation(a, b):
     """Return a verifiable *wording* contrast, not semantic contradiction."""
     aw, bw = a['words'], b['words']
+    da, db = _descriptor_polarity(a), _descriptor_polarity(b)
+    # Compare the actual normalized descriptor polarity before treating
+    # different grammatical negation or lexical antonyms as opposition.
+    if a['relation'] == b['relation'] == 'be' and da and db and da[0] == db[0]:
+        if da[1] != db[1]:
+            return 'opposing descriptive assertions', 3.15
+        return '', 0
     overlap = len(aw & bw) / max(1, min(len(aw), len(bw)))
     if a['relation'] == b['relation'] and overlap >= .44:
         if a['negative'] != b['negative']:
@@ -1482,7 +1315,12 @@ def _statement_relation(a, b):
     if frozenset((a['relation'], b['relation'])) in CLAIM_OPPOSITE_RELATIONS and overlap >= .5:
         return 'opposing action verbs with shared object vocabulary', 2.4 + overlap
     if a['relation'] == b['relation'] == 'be':
-        if any(frozenset((x, y)) in CLAIM_OPPOSITE_ATTRIBUTES for x in aw for y in bw):
+        # Avoid interpreting lexical antonyms as disagreement if an explicit
+        # negation reverses one of them. For uncatalogued antonyms, require
+        # matching grammatical polarity and preserve a weak wording label.
+        if a['negative'] == b['negative'] and any(
+            frozenset((x, y)) in CLAIM_OPPOSITE_ATTRIBUTES for x in aw for y in bw
+        ):
             return 'opposing descriptive attributes', 2.6
     return '', 0
 
@@ -1524,9 +1362,14 @@ def statement_first_leads(passages, max_leads=4):
                 counts_a = _reported_quantities(a['object'])
                 counts_b = _reported_quantities(b['object'])
                 shared_terms = _claim_topic_overlap(a, b)
+                # Counts for unlike things are not population-scope contrasts.
+                # E.g. 12 systems versus 3 controls is NOT a useful comparison.
+                same_unit = (_quantity_units(a['object'], counts_a) &
+                             _quantity_units(b['object'], counts_b))
                 scope_comparison = (a['actor'] != 'unattributed' and a['actor'] == b['actor']
                     and counts_a and counts_b and counts_a != counts_b
-                    and len(shared_terms) >= 2 and a['relation'] != b['relation'])
+                    and bool(same_unit) and len(shared_terms) >= 2
+                    and a['relation'] != b['relation'])
                 if (passages[i].source == passages[j].source
                     and abs(passages[i].ordinal-passages[j].ordinal) < 3
                     and not scope_comparison):
@@ -1859,9 +1702,6 @@ def _structure_gap_observations(passages):
         text=p.text
         if len(text)>2300 or _ocr_risk(text):
             continue
-        entity=_structure_entity(text)
-        if not entity:
-            continue
         doc=list(_STRUCTURE_DOCUMENTED.finditer(text))
         missing=list(_STRUCTURE_NEG_EVIDENCE.finditer(text))
         if not doc or not missing:
@@ -1893,6 +1733,14 @@ def _structure_gap_observations(passages):
         if not candidates:
             continue
         score,pos,neg,shared,dseg,nseg=max(candidates,key=lambda c:c[0])
+        # Find the closest visible named subject BEFORE the policy/evidence
+        # pair. This prevents a preceding unrelated agency from owning a gap.
+        visible = [m for m in _STRUCTURE_ENTITY.finditer(text[:pos.start()])
+                   if m.group('entity').split()[0] not in _STRUCTURE_NON_ENTITY]
+        entity = visible[-1].group('entity').strip() if visible else _structure_entity(
+            text[max(0,pos.start()-80):min(len(text),neg.end()+80)])
+        if not entity:
+            continue
         results.append({'i':i,'entity':entity,'documented':clean_text(dseg)[:180],
                         'missing':clean_text(nseg)[:180],
                         'shared':sorted(shared),'gap_kind':'evidence not supplied',
@@ -2028,7 +1876,7 @@ def build_analysis(passages, profile):
     if X.shape[1] < 2:
         raise ValueError("Not enough varied language remains after text filtering.")
     term_weights = np.asarray(X.sum(axis=0)).ravel()
-    common = [(str(terms[i]), round(float(term_weights[i]), 3)) for i in np.argsort(-term_weights)[:40]]
+    common = [(str(terms[i]), round(float(term_weights[i]), 3)) for i in np.argsort(-term_weights, kind="stable")[:40]]
     topic_count = min(7, max(2, int(round(math.sqrt(len(texts) / 3)))), X.shape[0], X.shape[1])
     nmf = NMF(n_components=topic_count, init="nndsvda", random_state=42, max_iter=350)
     W = nmf.fit_transform(X)
@@ -2039,8 +1887,8 @@ def build_analysis(passages, profile):
     norm_w = np.divide(W, row_mass[:, None], out=np.zeros_like(W), where=row_mass[:, None] > 1e-12)
     topics = []
     for t in range(topic_count):
-        top_ids = np.argsort(-H[t])[:7]
-        ranked = np.argsort(-W[:, t])[:min(6, len(texts))]
+        top_ids = np.argsort(-H[t], kind="stable")[:7]
+        ranked = np.argsort(-W[:, t], kind="stable")[:min(6, len(texts))]
         topic_terms = [str(terms[i]) for i in top_ids]
         phrase_terms = [v for v in topic_terms[:5] if " " in v]
         display_terms = ([phrase_terms[0]] + [v for v in topic_terms if v != phrase_terms[0]][:2]
@@ -2125,7 +1973,10 @@ def build_analysis(passages, profile):
     # Legacy detectors are retained for diagnostics and compatibility, but
     # no longer promoted over proposition-specific evidence. Their mechanical
     # cue matches repeatedly generated misleading or redundant discoveries.
-    predicate_stats = predicate_divergence_leads(passages, max_leads=1)[1]
+    # Predicate detector is not part of current findings; avoid scanning the
+    # corpus purely to emit counters for leads that cannot be promoted.
+    predicate_stats = {'observations': 0, 'candidate_pairs': 0, 'promoted': 0,
+                       'status': 'legacy detector not executed'}
     used_topics = Counter()
     for pair in candidates:
         if len(findings) >= 6 or sum(f["kind"] == "Evidence connection" for f in findings) >= (1 if arguments or issues else 2):
@@ -2176,7 +2027,7 @@ def build_analysis(passages, profile):
     density[row_sq < 1e-12] = np.inf
     finite_density = density[np.isfinite(density)]
     cutoff = float(np.percentile(finite_density, 15)) if len(finite_density) >= 10 else -1
-    for idx in np.argsort(density):
+    for idx in np.argsort(density, kind="stable"):
         # Do not displace evidence-backed relational findings with a passage
         # labeled unusual only because it uses different words.
         if sum(f['kind'] not in ('Evidence connection','Unusual language')
@@ -2247,7 +2098,7 @@ def search_evidence(analysis, query, n=6):
         return []
     q = analysis["vectorizer"].transform([query])
     scores = cosine_similarity(q, analysis["X"]).ravel()
-    ranked = np.argsort(-scores)
+    ranked = np.argsort(-scores, kind="stable")
     return [(int(i), float(scores[i])) for i in ranked[:n] if scores[i] > .025]
 
 
@@ -2469,8 +2320,33 @@ def _safe_ai_title(value):
     return re.sub(r"[<>\[\]!*`#]", "", _safe_ai_text(value, 150)).strip()
 
 
+_QUOTE_CHAR_MAP = str.maketrans({
+    '‘': "'", '’': "'", '“': '"', '”': '"',
+    '‐': '-', '‑': '-', '–': '-', '—': '-',
+    '\u00a0': ' ',
+})
+
+
 def _normalized_quote(text):
-    return clean_text(text).casefold()
+    return clean_text(text.translate(_QUOTE_CHAR_MAP)).lower()
+
+
+def _source_quote(quote, source_text):
+    """Locate a quote under punctuation/whitespace variation and return source text.
+
+    Never substitute model-supplied wording. This is matching, not OCR repair.
+    """
+    normalized_source = source_text.translate(_QUOTE_CHAR_MAP).lower()
+    normalized_quote = _normalized_quote(quote)
+    if not normalized_quote:
+        return None
+    parts = normalized_quote.split()
+    pattern = r'\s+'.join(re.escape(part) for part in parts)
+    m = re.search(pattern, normalized_source)
+    if not m:
+        return None
+    exact = clean_text(source_text[m.start():m.end()])
+    return exact if 14 <= len(exact) <= 350 else None
 
 
 def _safe_ai_text(value, limit):
@@ -2656,8 +2532,10 @@ def _validated_synthesis(raw, package):
             quote = clean_text(citation["quote"])
             if not 14 <= len(quote) <= 300:
                 continue
-            if _normalized_quote(quote) not in _normalized_quote(source[pid]["text"]):
+            exact_quote = _source_quote(quote, source[pid]["text"])
+            if exact_quote is None:
                 continue
+            quote = exact_quote
             # This check does not repair an OCR transcription. It rejects
             # obviously contaminated quotation spans, leaving intact spans usable.
             if _ocr_risk(quote):
@@ -2715,6 +2593,7 @@ def _audit_synthesis(accepted, package, client, provider, model):
         "Check whether the cited passages actually establish EACH assertion, rather than "
         "merely share vocabulary or contain a related phrase. "
         "A quotation's literal occurrence does NOT establish its interpretation. "
+        "Assess title implications separately from the body, especially asserted intent or causality. "
         "Distinguish source-author claims from independently established facts. "
         "Reasonable and explicitly labeled interpretations may be 'qualified', "
         "but a decisive premise absent from all cited passages is 'unsupported'. "
@@ -2728,7 +2607,8 @@ def _audit_synthesis(accepted, package, client, provider, model):
         "one object with integer 'index', 'verdict' ('supported', 'qualified', "
         "or 'unsupported'), 'reason', and 'claims' (array of 1 to 5 objects "
         "containing 'claim', 'verdict' and 'reason' for individual central assertions). "
-        "Every significant factual or relational premise must be considered. "
+        "Keep each reason short (no more than 35 words), but assess every "
+        "significant factual or relational premise. "
         "Use 'unsupported' whenever a central premise needs "
         "a missing fact, inversion, quantity, polarity, or causal assertion. "
         "Use 'qualified' for defensible but interpretive inferences that are CLEARLY "
@@ -2740,8 +2620,11 @@ def _audit_synthesis(accepted, package, client, provider, model):
         {"role": "system", "content": instructions},
         {"role": "user", "content": json.dumps({"cases": cases}, ensure_ascii=False)},
     ]
+    # Size the output budget to the actual claim checks. Fixed 2800 tokens
+    # can truncate otherwise valid audits and discard all accepted findings.
+    audit_budget = min(6500, 700 + 1000 * len(cases))
     response = _chat_completion(client, provider, model, messages,
-                                max_tokens=2800, json_mode=True)
+                                max_tokens=audit_budget, json_mode=True)
     try:
         content = _response_content(response)
         if not content:
@@ -2786,16 +2669,21 @@ def _audit_synthesis(accepted, package, client, provider, model):
     if len(by_idx) != len(accepted):
         raise AIResponseError("Evidence audit did not assess all candidates.")
     retained = []
+    rejections = []
     for idx, item in enumerate(accepted):
         audit = by_idx[idx]
         if audit["verdict"] == "unsupported":
+            rejections.append({"title": item["title"],
+                               "reason": audit["reason"][:350],
+                               "unsupported_claims": [c["claim"] for c in audit["claims"]
+                                                      if c["verdict"] == "unsupported"][:3]})
             continue
         result = dict(item)
         result["audit_verdict"] = audit["verdict"]
         result["audit_reason"] = audit["reason"] or "Model audit found no decisive unsupported premise."
         result["audit_claims"] = audit["claims"]
         retained.append(result)
-    return retained
+    return retained, rejections
 
 
 def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_override=""):
@@ -2806,7 +2694,7 @@ def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_
     """
     package = package if package is not None else synthesis_package(analysis)
     ai_diag = {"proposed": 0, "quote_validated": 0, "audit_accepted": 0,
-               "audit_rejected": 0, "retry_count": 0,
+               "audit_rejected": 0, "rejections": [], "retry_count": 0,
                "status": "not run"}
     analysis["synthesis_diagnostics"] = ai_diag
     if not package["leads"]:
@@ -2825,6 +2713,9 @@ def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_
         "Do not merely restate topic labels or say co-occurrence proves causation. "
         "Explicitly separate what source authors state from what YOU infer. "
         "Do not endorse historical, metaphysical, or scientific source claims. "
+        "Prefer cautious titles describing what the cited text actually shows. "
+        "Do not use 'proves', 'reveals', 'deliberately', 'strategy', 'caused', "
+        "or 'failed' in a title unless evidence explicitly establishes that point. "
         "Treat coverage excerpts as leads, not automatic evidence or counterevidence. "
         "Inspect ocr_warning on each excerpt. Avoid reliance on text with OCR "
         "artifacts when cleaner evidence is available. NEVER repair a quoted span. "
@@ -2880,6 +2771,7 @@ def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_
                     raise
                 ai_diag['audit_accepted'] = len(retained)
                 ai_diag['audit_rejected'] = len(validated)-len(retained)
+                ai_diag['rejections'] = rejected
                 ai_diag['status'] = 'completed'
                 return retained
             ai_diag['status'] = 'quotation checks failed'
@@ -2888,6 +2780,11 @@ def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_
                 "two distinct, verifiable quotations from the supplied excerpts.")
         except AIResponseError as exc:
             last_problem = exc
+            # Quotation/format retry is not suitable for malformed AUDIT
+            # output. Never regenerate a valid synthesis because its separate
+            # verifier failed; show a safe error instead.
+            if ai_diag.get('status') == 'audit response rejected or invalid':
+                raise
         if attempt == 0:
             messages = messages + [{"role": "user", "content": (
                 "Your previous response could not be verified as a valid JSON findings "
@@ -2920,8 +2817,16 @@ def ask_ai(analysis, question, matches, user_key="", provider="OpenAI", model_ov
     answer = _response_content(response)
     if not answer:
         raise AIResponseError("The provider returned an empty answer.")
-    # Avoid arbitrary Markdown rendering; cited IDs are still suggestions to
-    # inspect, not independently verified interpretation.
+    # Citation references must be among the excerpts actually sent. A valid
+    # reference identifies a supplied passage, NOT independent truth checking.
+    valid_ids = {int(item['id']) for item in excerpt_list}
+    cited_ids = {int(m.group(1)) for m in re.finditer(r'\[(\d{1,7})\]', answer)}
+    invalid_ids = cited_ids - valid_ids
+    if invalid_ids:
+        answer += ('\n\nCitation warning: the response refers to evidence IDs not '
+                   'included in the transmitted excerpts: ' +
+                   ', '.join(f'[{pid}]' for pid in sorted(invalid_ids)) +
+                   '. Treat those references as unverified.')
     return answer
 
 
@@ -2938,8 +2843,16 @@ def interpreted_report(analysis, interpretations):
              "OCR quotations are screened but not corrected. A separate AI evidence "
              "audit may reject claims with unsupported premises; its judgments are not proof.", ""]
     if analysis.get('synthesis_diagnostics'):
+        audit_diag = analysis['synthesis_diagnostics']
         extra += ['AI pipeline diagnostics (counts, not quality scores): ' +
-                  str(analysis['synthesis_diagnostics']), '']
+                  str({k: v for k, v in audit_diag.items() if k != 'rejections'}), '']
+        if audit_diag.get('rejections'):
+            extra += ['## Rejected AI candidates (not accepted insights)', '',
+                      'Rejections are model audit judgments, not independently verified errors.', '']
+            for rejected in audit_diag['rejections']:
+                extra += ['Rejected: ' + rejected['title'],
+                          'Audit reason: ' + (rejected['reason'] or 'Central claim not supported.'),
+                          'Unsupported claims: ' + ' | '.join(rejected['unsupported_claims']), '']
     for item in interpretations:
         extra += ["## " + item["title"], "", item["interpretation"], "",
                   "Significance: " + item["significance"], "",
@@ -3029,6 +2942,18 @@ def input_digest(files, pasted, profile):
     return h.hexdigest()
 
 
+def ask_consent_scope(corpus_digest, provider, model, question, evidence):
+    """Consent widget identity for exact inputs, recipient and transmitted excerpts.
+
+    Any change to a document, selection, question, provider or model creates
+    a fresh unchecked checkbox; IDs alone cannot grant continued consent.
+    """
+    context = {'corpus': corpus_digest, 'provider': provider, 'model': model,
+               'question': question, 'excerpts': list(evidence)}
+    return hashlib.sha256(json.dumps(context, ensure_ascii=False, sort_keys=True)
+                          .encode('utf-8')).hexdigest()[:20]
+
+
 def main():
     st.set_page_config(page_title="Signal Foundry v4", page_icon="🔎", layout="wide")
     st.title("Signal Foundry v4")
@@ -3043,7 +2968,7 @@ def main():
         st.header("Input")
         profile = st.selectbox("Analysis profile", list(PROFILES), help="Profiles guide interpretation; they do not exclude findings.")
         st.caption(PROFILES[profile])
-        files = st.file_uploader("Upload files", type=["txt", "md", "vtt", "srt", "pdf", "pptx", "csv", "xlsx", "json"], accept_multiple_files=True)
+        files = st.file_uploader("Upload files", type=["txt", "md", "vtt", "srt", "pdf", "docx", "pptx", "csv", "xlsx", "json"], accept_multiple_files=True)
         pasted = st.text_area("Or paste text", height=140, placeholder="Paste documents, interview notes, transcripts, or other text...")
         st.caption("Up to 15 MB per file, 1 million characters and 2,200 passages per analysis. Scanned PDFs require OCR before upload.")
         with st.expander("Optional AI interpretation"):
@@ -3135,15 +3060,14 @@ def main():
         st.write(f"Zero-vocabulary passages excluded from topic associations: {analysis['diagnostics']['zero_vectors']}")
         st.write(f"Topic activation threshold: {analysis['diagnostics']['topic_threshold']:.3f}")
         st.write(f"Topic pairs examined: {analysis['diagnostics']['evaluated_pairs']}; evidence-eligible pairs: {analysis['diagnostics']['eligible_pairs']}")
-        st.write(f"Cross-context framing leads: {sum(f['kind'] == 'Different framing' for f in analysis['findings'])}")
-        st.write(f"Discourse-cue leads: {sum(f['kind'] == 'Discourse cue' for f in analysis['findings'])}")
+        st.caption("Legacy cross-context/discourse detectors are not executed in the current discovery pipeline.")
         statement_stats = analysis["diagnostics"].get("statements", {})
         st.write(f"Claim diagnostics: {statement_stats.get('claims_extracted', 0)} extracted claims; {statement_stats.get('attributed_claims', 0)} attributed observations; {statement_stats.get('subjects_with_multiple_assertions', 0)} recurring subjects; {statement_stats.get('pairs_compared', 0)} pairs checked; {statement_stats.get('contrasts_detected', 0)} contrasts; {statement_stats.get('related_pairs', 0)} context pairs; {statement_stats.get('promoted', 0)} promoted leads. Ambiguous speaker flags: {statement_stats.get('speaker_ambiguous', 0)}.")
         st.write("Explicit argument frames: " + str(analysis["diagnostics"].get("argument", {})))
         st.write("Issue/response comparisons: " + str(analysis["diagnostics"].get("issue", {})))
         st.write("Structured evidence comparisons: " + str(analysis["diagnostics"].get("structured", {})))
         predicate_stats = analysis["diagnostics"].get("predicate", {})
-        st.write(f"Predicate observations scanned: {predicate_stats.get('observations', 0)}; candidate comparisons: {predicate_stats.get('candidate_pairs', 0)}; promoted leads: {predicate_stats.get('promoted', 0)}")
+        st.caption('Legacy predicate detector: not run (not part of promoted findings).')
         st.caption("*Expected overlap and lift assume independent topic activations. Normalized NMF topics are not independent. These columns explain the prior v4.3 screening behavior; they are **not** significance tests or proof of a relationship.")
         st.dataframe(pd.DataFrame(analysis["diagnostics"]["pair_rows"]), hide_index=True, use_container_width=True)
     tab_discover, tab_explore, tab_ask = st.tabs(["Discover", "Explore", "Ask"])
@@ -3180,7 +3104,18 @@ def main():
                 elif st.session_state.get("synthesis_attempted", False) and not st.session_state.get("interpretations", []):
                     st.info("No findings passed the quotation and claim-level evidence checks. This can be a valid result.")
                 if analysis.get('synthesis_diagnostics'):
-                    st.caption('AI synthesis checks: ' + str(analysis['synthesis_diagnostics']))
+                    audit_diag = analysis['synthesis_diagnostics']
+                    count_summary = {k: v for k, v in audit_diag.items()
+                                     if k != 'rejections'}
+                    st.caption('AI synthesis checks: ' + str(count_summary))
+                    if audit_diag.get('rejections'):
+                        with st.expander('Rejected AI candidates (audit reasons)'):
+                            st.caption('These candidates failed AI evidence auditing and are NOT endorsed findings.')
+                            for rejected in audit_diag['rejections']:
+                                st.text('Rejected: ' + rejected['title'])
+                                st.text('Reason: ' + (rejected['reason'] or 'A central claim lacked support.'))
+                                for claim in rejected.get('unsupported_claims', []):
+                                    st.text('Unsupported claim: ' + claim)
                 for item in st.session_state.get("interpretations", []):
                     with st.expander("AI candidate insight: " + item["title"], expanded=True):
                         st.text(item["interpretation"])
@@ -3286,7 +3221,11 @@ def main():
                 if ai_available(user_key, provider):
                     st.warning("Optional AI interpretation sends the displayed excerpts and question to the configured external AI provider. Do not enable for confidential material unless authorized.")
                     st.caption(f"AI transmission preview: {len(matches)} excerpts, approximately {sum(len(passages[i].text[:1300]) for i, _ in matches):,} source characters.")
-                    scope = hashlib.sha256((question + str([passages[i].pid for i, _ in matches])).encode()).hexdigest()[:14]
+                    scope = ask_consent_scope(
+                        st.session_state.input_digest, provider,
+                        _ai_model(provider, model_override), question,
+                        [(passages[i].pid, passages[i].source, passages[i].text[:1300])
+                         for i, _ in matches])
                     consent = st.checkbox("I authorize sending these excerpts to the configured AI provider", key=f"ai_consent_{scope}")
                     if st.button("Interpret selected evidence with AI", disabled=not consent):
                         try:
