@@ -20,7 +20,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.5.7"
+APP_VERSION = "4.5.8"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -574,6 +574,141 @@ def cross_context_leads(passages, X, vec, max_leads=2):
     return leads
 
 
+
+# Discourse connectives are observable rhetorical cues, not proof of a causal,
+# adversarial, or conditional relationship. Match at clause level, not across
+# arbitrarily distant sentences. No new NLP model or dependency is needed.
+_DISCOURSE_CUES = {
+    "contrast": re.compile(r"\b(?:however|whereas|although|nevertheless|nonetheless|on the contrary|in contrast)\b", re.I),
+    "explanation": re.compile(r"\b(?:because|therefore|consequently|thus|hence|as a result|results? in|leads? to|depends? on|owing to|due to)\b", re.I),
+    "condition": re.compile(r"\b(?:if|unless|provided that|only if|in the event that)\b", re.I),
+}
+_DISCOURSE_AMBIGUOUS = re.compile(r"\b(?:said|asked|replied|claimed|argued|according to|reportedly|alleged)\b", re.I)
+_DISCOURSE_NEGATION = re.compile(r"\b(?:not|never|no|neither|nor|without|doesn't|didn't|cannot|can't)\b", re.I)
+
+
+def _discourse_clause_observations(sentence, terms_a, terms_b):
+    """Return tightly anchored observations of two topic vocabularies around a cue.
+
+    This deliberately does not attempt to resolve grammatical arguments,
+    attribution or negation. Text in quotation marks is treated as ambiguous.
+    """
+    if not 48 <= len(sentence) <= 650:
+        return []
+    found = []
+    for kind, pattern in _DISCOURSE_CUES.items():
+        for m in pattern.finditer(sentence):
+            left, right = sentence[:m.start()].strip(), sentence[m.end():].strip()
+            if len(left) < 14 or len(right) < 14:
+                continue
+            # The connective must lie between anchored topic vocabulary,
+            # rather than merely co-occurring somewhere in the passage.
+            ab = _anchored_terms(left, terms_a) and _anchored_terms(right, terms_b)
+            ba = _anchored_terms(left, terms_b) and _anchored_terms(right, terms_a)
+            if not (ab or ba):
+                continue
+            # Require nontrivial content on both sides, without mistaking
+            # connective proximity for verified semantic argument roles.
+            if len(tokens(left)) < 3 or len(tokens(right)) < 3:
+                continue
+            # Flag uncertain speech/negation, and avoid promoting a passage
+            # with both unless another cleaner piece of evidence exists.
+            ambiguous = bool(_DISCOURSE_AMBIGUOUS.search(sentence)) or bool(re.search(r'["“”]', sentence))
+            negated = bool(_DISCOURSE_NEGATION.search(sentence))
+            found.append({"type": kind, "cue": m.group(0), "sentence": sentence,
+                          "direction": "A to B" if ab else "B to A",
+                          "ambiguous": ambiguous, "negated": negated})
+    return found
+
+
+def discourse_leads(passages, topics, pairs, max_leads=2):
+    """Find repeated, evidence-linked connective patterns within topic pairs.
+
+    This is a screening step, not rhetorical parsing or logical entailment.
+    Repeat observations must occur in separated source stretches and contain
+    at least one clean, nonquoted, nonnegated example.
+    """
+    ranked = []
+    for pair in pairs:
+        if pair["duplicate_terms"] or len(pair["eligible"]) < 4:
+            continue
+        a, b = pair["a"], pair["b"]
+        # Limit anchors to distinctive topic terms, reducing accidental matches.
+        terms_a, terms_b = topics[a]["terms"][:5], topics[b]["terms"][:5]
+        by_type = defaultdict(list)
+        for idx in pair["eligible"]:
+            passage = passages[idx]
+            if evidence_completeness(passage.text) < .65 or _ocr_risk(passage.text):
+                continue
+            for sentence in _sentences(passage.text):
+                for obs in _discourse_clause_observations(sentence, terms_a, terms_b):
+                    by_type[obs["type"]].append((idx, obs))
+        for kind, matches in by_type.items():
+            unique = {}
+            for idx, obs in matches:
+                previous = unique.get(idx)
+                if previous is None or (previous["ambiguous"] or previous["negated"]) and not (obs["ambiguous"] or obs["negated"]):
+                    unique[idx] = obs
+            if len(unique) < 2:
+                continue
+            clean = [(i, o) for i, o in unique.items() if not o["ambiguous"] and not o["negated"]]
+            if len(clean) < 2:
+                continue
+            selected = []
+            for i, obs in sorted(clean, key=lambda x: x[0]) + sorted(unique.items()):
+                if i in selected:
+                    continue
+                if any(unique[j]["sentence"] == obs["sentence"] for j in selected):
+                    continue
+                if any(passages[i].source == passages[j].source and
+                       abs(passages[i].ordinal - passages[j].ordinal) < 4 for j in selected):
+                    continue
+                selected.append(i)
+                if len(selected) == 3:
+                    break
+            if len(selected) < 2:
+                continue
+            types = Counter(o["direction"] for o in unique.values())
+            score = math.log1p(len(unique)) + .14 * len(selected) + .12 * len(clean)
+            ranked.append((score, kind, pair, selected, unique, types))
+    ranked.sort(key=lambda x: (-x[0], x[1], x[2]["a"], x[2]["b"]))
+    results = []
+    used_pairs = set()
+    for score, kind, pair, selected, observations, directions in ranked:
+        if len(results) >= max_leads:
+            break
+        key = (pair["a"], pair["b"])
+        if key in used_pairs:
+            continue
+        used_pairs.add(key)
+        left_name = topics[pair["a"]]["name"]
+        right_name = topics[pair["b"]]["name"]
+        cues = ", ".join(sorted({observations[i]["cue"].lower() for i in selected}))
+        label = {"contrast": "contrast", "explanation": "explanatory", "condition": "conditional"}[kind]
+        results.append({
+            "kind": "Discourse cue",
+            "title": f"{label.capitalize()} language linking {left_name} / {right_name}",
+            "summary": (f"In {len(observations)} passages, vocabulary from these two themes appears "
+                        f"on opposite sides of an observed {label} connective. Selected cue(s): {cues}. "
+                        "Inspect the quoted sentences to determine whether the concepts themselves "
+                        "are meaningfully related; the lexical cue alone does not establish this."),
+            "evidence": selected,
+            "topic_pair": [pair["a"], pair["b"]],
+            "source_count": len({passages[i].source for i in selected}),
+            "strength": score,
+            "diagnostic": (f"{len(observations)} candidate passages, {len(selected)} separated evidence "
+                           f"passages; {sum(not o['ambiguous'] and not o['negated'] for o in observations.values())} "
+                           "without detected quotation/speaker or negation flags. "
+                           "Connectives are sentence-local; grammatical argument roles are not verified."),
+            "caution": ("Lexical discourse cues do not prove causality, contradiction, dependence, "
+                        "speaker attribution or an author's position. Check the original context."),
+            "discourse_details": [{"pid": passages[i].pid, "cue": observations[i]["cue"],
+                                   "sentence": observations[i]["sentence"],
+                                   "speaker_warning": observations[i]["ambiguous"],
+                                   "negation_warning": observations[i]["negated"]} for i in selected]
+        })
+    return results
+
 def _evidence_bridge(passages, selected, left, right):
     """An observable recurring word in distinct selected passages, if any.
 
@@ -620,7 +755,7 @@ def build_analysis(passages, profile):
         phrase_terms = [v for v in topic_terms[:5] if " " in v]
         display_terms = ([phrase_terms[0]] + [v for v in topic_terms if v != phrase_terms[0]][:2]
                          if phrase_terms else topic_terms[:3])
-        topics.append({"name": " 路 ".join(display_terms),
+        topics.append({"name": " · ".join(display_terms),
                        "terms": topic_terms,
                        "support": int(((np.argmax(W, axis=1) == t) & valid).sum()),
                        "evidence": [int(i) for i in ranked if valid[i] and W[i, t] > 0]})
@@ -678,7 +813,10 @@ def build_analysis(passages, profile):
                          (1.0 + 0.07 * min(unique_sources - 1, 4)))
         candidates.append(pair)
     candidates.sort(key=lambda x: x["score"], reverse=True)
-    findings = cross_context_leads(passages, X, vec, max_leads=1)
+    # Discourse observations are promoted only with multiple separated examples.
+    # Preserve the existing topic and framing leads as independent baselines.
+    discourse = discourse_leads(passages, topics, pairs, max_leads=2)
+    findings = discourse + cross_context_leads(passages, X, vec, max_leads=1)
     used_topics = Counter()
     for pair in candidates:
         if len(findings) >= 5:
@@ -773,7 +911,7 @@ def evidence_view(analysis, ids, show_heading=True):
     for i in ids:
         p = passages[int(i)]
         if show_heading:
-            st.caption(f"Evidence {p.pid} 路 {p.source} 路 {p.location}")
+            st.caption(f"Evidence {p.pid} · {p.source} · {p.location}")
         if evidence_completeness(p.text) < .7:
             st.caption("Source fragment: boundaries remain incomplete in the original extraction.")
         st.text(p.text)
@@ -1085,7 +1223,7 @@ def synthesis_package(analysis):
     not automatically counterevidence or substantive discoveries.
     """
     leads = [f for f in analysis["findings"]
-             if f["kind"] in ("Evidence connection", "Different framing")][:5]
+             if f["kind"] in ("Evidence connection", "Different framing", "Discourse cue")][:5]
     mode = "connections" if leads else "themes"
     if not leads:
         for t, topic in enumerate(analysis["topics"]):
@@ -1482,17 +1620,27 @@ def interpreted_report(analysis, interpretations):
 
 
 def export_report(analysis):
-    rows = ["# Signal Foundry v4 路 Discovery Report", "", f"Profile: {analysis['profile']}",
+    rows = ["# Signal Foundry v4 · Discovery Report", "", f"Profile: {analysis['profile']}",
             f"Passages: {len(analysis['passages'])}; sources: {len(analysis['sources'])}",
             "", f"Version: {APP_VERSION}; zero-vocabulary passages: {analysis['diagnostics']['zero_vectors']}",
             "", "Findings are exploratory leads, not verified conclusions. Optional AI interpretations are separate and require explicit consent.",
             "Statistical overlap measures are descriptive; normalized NMF topics are not independent, and lift must not be interpreted as relationship significance.",
-            "Cross-context framing leads compare lexical cues in separate passages; they are not verified contradictions, shifts in author opinion, or semantic relationships.",
+            "Cross-context framing and sentence-local discourse leads are lexical observations, not verified argument structure, causality, or contradiction.",
             "Excerpts have conservative OCR/whitespace normalization; source locations may span adjacent input records when sentences were joined.", ""]
     for idx, finding in enumerate(analysis["findings"], 1):
         rows += [f"## {idx}. {finding['title']} ({finding['kind']})", "", finding["summary"],
                  "", finding.get("diagnostic", ""),
                  "", f"Caution: {finding['caution']}", ""]
+        if finding.get("discourse_details"):
+            for detail in finding["discourse_details"]:
+                notes = []
+                if detail["speaker_warning"]:
+                    notes.append("possible quotation/speaker ambiguity")
+                if detail["negation_warning"]:
+                    notes.append("negation present")
+                rows += [f"Discourse cue in evidence [{detail['pid']}]: {detail['cue']}",
+                         f"Sentence: {detail['sentence']}",
+                         ("Caution: " + "; ".join(notes)) if notes else "", ""]
         for i in finding["evidence"]:
             p = analysis["passages"][i]
             rows += [f"Evidence [{p.pid}] {p.source}, {p.location}:", "", "````text", p.text, "````", ""]
@@ -1511,7 +1659,7 @@ def input_digest(files, pasted, profile):
 
 
 def main():
-    st.set_page_config(page_title="Signal Foundry v4", page_icon="馃攷", layout="wide")
+    st.set_page_config(page_title="Signal Foundry v4", page_icon="🔎", layout="wide")
     st.title("Signal Foundry v4")
     st.caption("Discover patterns. Examine evidence. Investigate deeper.")
     if "analysis" not in st.session_state:
@@ -1564,7 +1712,7 @@ def main():
                 st.session_state.ai_consent = False
                 st.rerun()
         st.divider()
-        st.caption(f"Version {APP_VERSION} 路 No database 路 Local computational analysis")
+        st.caption(f"Version {APP_VERSION} · No database · Local computational analysis")
     ai_selection = (provider, _ai_model(provider, model_override))
     if st.session_state.get("ai_selection") != ai_selection:
         st.session_state.ai_selection = ai_selection
@@ -1617,6 +1765,7 @@ def main():
         st.write(f"Topic activation threshold: {analysis['diagnostics']['topic_threshold']:.3f}")
         st.write(f"Topic pairs examined: {analysis['diagnostics']['evaluated_pairs']}; evidence-eligible pairs: {analysis['diagnostics']['eligible_pairs']}")
         st.write(f"Cross-context framing leads: {sum(f['kind'] == 'Different framing' for f in analysis['findings'])}")
+        st.write(f"Discourse-cue leads: {sum(f['kind'] == 'Discourse cue' for f in analysis['findings'])}")
         st.caption("*Expected overlap and lift assume independent topic activations. Normalized NMF topics are not independent. These columns explain the prior v4.3 screening behavior; they are **not** significance tests or proof of a relationship.")
         st.dataframe(pd.DataFrame(analysis["diagnostics"]["pair_rows"]), hide_index=True, use_container_width=True)
     tab_discover, tab_explore, tab_ask = st.tabs(["Discover", "Explore", "Ask"])
@@ -1669,7 +1818,7 @@ def main():
                         for citation in item["evidence"]:
                             pid = citation["id"]
                             p = passages[analysis["pid_to_idx"][pid]]
-                            st.caption(f"[{pid}] {p.source} 路 {p.location}")
+                            st.caption(f"[{pid}] {p.source} · {p.location}")
                             st.text(citation["quote"])
             else:
                 st.info("Not enough substantive evidence was available for synthesis. Explore and Ask remain available.")
@@ -1725,7 +1874,7 @@ def main():
             else:
                 st.write("**Relevant source excerpts**")
                 for i, score in matches:
-                    with st.expander(f"Evidence {passages[i].pid} 路 {passages[i].source} 路 similarity {score:.2f}"):
+                    with st.expander(f"Evidence {passages[i].pid} · {passages[i].source} · similarity {score:.2f}"):
                         evidence_view(analysis, [i])
                 if ai_available(user_key, provider):
                     st.warning("Optional AI interpretation sends the displayed excerpts and question to the configured external AI provider. Do not enable for confidential material unless authorized.")
