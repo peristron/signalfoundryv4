@@ -20,7 +20,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.5.2"
+APP_VERSION = "4.5.3"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -835,54 +835,83 @@ def _safe_ai_text(value, limit):
 
 
 def synthesis_package(analysis):
-    """Share a bounded, auditable set of cross-theme + adjacent-topic excerpts.
+    """Build a bounded, source-aware evidence sample for optional interpretation.
 
-    Additional topic-specific passages provide a chance to challenge a proposed
-    relationship. They are *context*, not computationally established rebuttals.
+    Include selected lead evidence, adjacent topic context, and a small independent
+    coverage sample. Coverage passages are not corroboration or counterevidence.
+    No external AI call occurs here.
     """
     leads = [f for f in analysis["findings"] if f["kind"] == "Evidence connection"][:5]
-    # If the statistical stage finds no connection, do not forbid investigation.
-    # Present several dominant topics as *starting points*, not as evidence of
-    # relationships, and permit AI to return zero insights if none are supported.
     mode = "connections" if leads else "themes"
     if not leads:
         for t, topic in enumerate(analysis["topics"]):
             if topic["support"] > 0 and topic["evidence"]:
                 leads.append({"title": "Investigate theme: " + topic["name"],
-                              "evidence": topic["evidence"][:3],
-                              "topic_pair": [t]})
+                              "evidence": topic["evidence"][:3], "topic_pair": [t]})
             if len(leads) >= 5:
                 break
     if not leads:
-        return {"profile": analysis["profile"], "mode": mode, "leads": [], "excerpts": []}
-    indices, indexed = [], set()
+        return {"profile": analysis["profile"], "mode": mode,
+                "leads": [], "excerpts": [], "sampling_note": "No substantive evidence"}
 
-    def add(i):
+    passages = analysis["passages"]
+    selected, seen = [], set()
+    MAX_EXCERPTS = 28
+    MAX_CHARS = 19000
+    char_total = 0
+    def add(i, role):
+        nonlocal char_total
         i = int(i)
-        if i not in indexed and len(indices) < 24:
-            indices.append(i)
-            indexed.add(i)
+        if i in seen or len(selected) >= MAX_EXCERPTS:
+            return False
+        text = passages[i].text[:1500]
+        if char_total + len(text) > MAX_CHARS:
+            return False
+        seen.add(i)
+        selected.append((i, role))
+        char_total += len(text)
+        return True
 
-    # Prioritize direct support before optional context. The same shared passage
-    # may support several leads; transmit it only once.
     for f in leads:
         for i in f["evidence"]:
-            add(i)
+            add(i, "lead evidence")
     for f in leads:
-        for topic_idx in f.get("topic_pair", []):
-            for i in analysis["topics"][topic_idx]["evidence"]:
-                if i not in indexed and evidence_completeness(analysis["passages"][i].text) >= .6:
-                    add(i)
+        for t in f.get("topic_pair", []):
+            for i in analysis["topics"][t]["evidence"]:
+                if evidence_completeness(passages[i].text) >= .6 and add(i, "topic context"):
                     break
-    passages = analysis["passages"]
+
+    # A small, independent source-and-position sample reduces dependence on
+    # the highest-ranked leads. It is explicitly labelled as coverage, not proof.
+    by_source = defaultdict(list)
+    for i, passage in enumerate(passages):
+        if i not in seen and len(passage.text) >= 180 and evidence_completeness(passage.text) >= .6:
+            by_source[passage.source].append(i)
+    source_names = sorted(by_source)
+    # Sample the beginning, middle and end of each source, then fill remaining
+    # slots with diverse topic representatives. Never tailor to source vocabulary.
+    for fraction in (.15, .50, .85):
+        for source in source_names:
+            indices = by_source[source]
+            if indices:
+                add(indices[min(len(indices)-1, int(fraction * len(indices)))], "coverage sample")
+    for topic in analysis["topics"]:
+        for i in topic["evidence"]:
+            if add(i, "coverage sample"):
+                break
+
     return {
         "profile": analysis["profile"], "mode": mode,
+        "sampling_note": ("Selected lead evidence plus topic context and limited "
+                          "source coverage. This is not a complete corpus review; "
+                          "coverage samples are not evidence against any claim."),
         "leads": [{"number": n, "candidate": f["title"],
                    "support_ids": [passages[i].pid for i in f["evidence"]]}
                   for n, f in enumerate(leads, 1)],
         "excerpts": [{"id": passages[i].pid, "source": passages[i].source,
-                      "location": passages[i].location, "text": passages[i].text[:1500]}
-                     for i in indices],
+                      "location": passages[i].location, "selection_role": role,
+                      "text": passages[i].text[:1500]}
+                     for i, role in selected],
     }
 
 
@@ -906,7 +935,7 @@ def _validated_synthesis(raw, package):
         significance = _safe_ai_text(item.get("significance"), 500)
         alternative = _safe_ai_text(item.get("alternative"), 500)
         limitation = _safe_ai_text(item.get("limitation"), 500)
-        if not interpretation or not title or not alternative or not limitation:
+        if not interpretation or not title or not significance or not alternative or not limitation:
             continue
         quoted = []
         for citation in item.get("evidence", []) if isinstance(item.get("evidence"), list) else []:
@@ -928,12 +957,22 @@ def _validated_synthesis(raw, package):
         # Demand distinct evidence, not two quotes from the same paragraph.
         if len(quoted) < 2:
             continue
+        # Avoid repeating the same interpretation under different headings.
+        # This is a conservative lexical duplicate check, not semantic proof.
+        signature = set(tokens(title + " " + interpretation))
+        if any(len(signature & prev["_signature"]) / max(1, min(len(signature), len(prev["_signature"]))) > .82
+               and len(set(q["id"] for q in quoted) & set(prev["evidence_ids"])) >= 2
+               for prev in accepted):
+            continue
         accepted.append({"title": title, "interpretation": interpretation,
                          "significance": significance, "alternative": alternative,
                          "limitation": limitation, "evidence": quoted[:5],
-                         "evidence_ids": [q["id"] for q in quoted[:5]]})
+                         "evidence_ids": [q["id"] for q in quoted[:5]],
+                         "_signature": signature})
         if len(accepted) >= 4:
             break
+    for item in accepted:
+        item.pop("_signature", None)
     return accepted
 
 
@@ -954,6 +993,14 @@ def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_
         "{\"insights\": []} if nothing is convincingly supported. "
         "Do not simply restate topic names or claim that overlap proves causality. "
         "Discuss what the source authors assert, without endorsing factual claims. "
+        "Separate explicit source claims from your own inference in the interpretation. "
+        "Do not describe a shared mechanism, cause, proof, or repeatable method "
+        "unless the cited text actually establishes it; otherwise say 'the author "
+        "suggests' or 'the passages may imply'. Look for qualifications and "
+        "plausible counterexamples in the supplied context and coverage excerpts. "
+        "Do not call a topic-only or coverage excerpt counterevidence without "
+        "a specific opposing statement. Prefer fewer insights over weak claims. "
+        "Acknowledge that the supplied excerpts are a sample, not the full corpus. "
         "For EACH insight, cite at least TWO DIFFERENT supplied passage IDs. "
         "Copy a 14-300 character EXACT VERBATIM span from EACH cited passage, "
         "including its original punctuation. Never invent, correct, or paraphrase "
@@ -1038,7 +1085,8 @@ def interpreted_report(analysis, interpretations):
     extra = ["# Optional AI synthesis", "",
              "Interpretations are generated hypotheses, not verified conclusions. "
              "Quoted spans were checked against the transmitted excerpts; "
-             "this does not prove the proposed reasoning.", ""]
+             "this does not prove the proposed reasoning. The model examined "
+             "a bounded evidence sample, not the full corpus.", ""]
     for item in interpretations:
         extra += ["## " + item["title"], "", item["interpretation"], "",
                   "Significance: " + item["significance"], "",
@@ -1196,6 +1244,7 @@ def main():
                 count, char_count, source_names = synthesis_preview(package)
                 st.warning("AI synthesis sends selected excerpts to the configured external provider. Use only if you are authorized to share this text. Model interpretations can still be wrong.")
                 st.caption(f"Transmission preview: {count} distinct excerpts, {char_count:,} text characters from {len(source_names)} source(s): " + ", ".join(source_names[:6]))
+                st.caption(package.get("sampling_note", ""))
                 if package["mode"] == "themes":
                     st.caption("No cross-theme leads qualified computationally; AI will examine distinct themes and may return no supported relationships.")
                 consent = st.checkbox("I authorize sending these source excerpts for AI synthesis",
