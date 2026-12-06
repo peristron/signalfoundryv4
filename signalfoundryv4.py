@@ -20,7 +20,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.2.0"
+APP_VERSION = "4.3.0"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -62,7 +62,7 @@ def normalize_source_text(value):
 
 def fingerprint(text):
     # Robust against OCR punctuation, whitespace, and repeated quotations.
-    return " ".join(re.findall(r"[a-z]+", text.lower()))
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
 
 
 
@@ -123,18 +123,18 @@ def topic_sentence(text, terms):
     """Extract a complete representative sentence; never invent a claim."""
     sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z\"'0-9])", text)
     terms = [t.lower() for t in terms if len(t) > 3]
-    ranked = sorted(sentences, key=lambda x: (sum(t in x.lower() for t in terms), min(len(x), 300)), reverse=True)
+    ranked = sorted(sentences, key=lambda x: (sum(bool(re.search(r"\b" + re.escape(t) + r"\b", x, re.I)) for t in terms), min(len(x), 300)), reverse=True)
     for sentence in ranked:
         if 45 <= len(sentence) <= 420:
             return sentence
-    return clean_text(text)[:320]
+    return (sentences[0][:317].rsplit(" ", 1)[0] + "…") if len(sentences[0]) > 320 else sentences[0]
 
 
 def relationship_brief(a, b, passages, evidence):
     """An evidence-first lead, not a generated semantic conclusion."""
     first = topic_sentence(passages[evidence[0]].text, a["terms"][:4] + b["terms"][:4])
     second = topic_sentence(passages[evidence[1]].text, a["terms"][:4] + b["terms"][:4]) if len(evidence) > 1 else ""
-    return ("The source discusses these subjects together. Representative statements: "
+    return ("The selected passages discuss these subjects together. Representative statements: "
             + f'“{first}”' + (f' and “{second}”' if second and second != first else "")
             + ". These are source excerpts, not an inferred explanation; inspect the evidence to assess the relationship.")
 
@@ -196,34 +196,51 @@ def parse_file(filename, blob):
 
 
 def make_passages(files, pasted):
-    passages, issues, total_chars = [], [], 0
-    seen = set()
+    """Retain per-source corroboration, fair source coverage and visible truncation."""
+    passages, issues = [], []
     inputs = [("Pasted text", [("text", pasted)])] if pasted.strip() else []
+    name_counts = Counter()
     for file in files:
         if file.size > MAX_FILE_BYTES:
             issues.append(f"{file.name}: exceeds 15 MB per-file limit")
             continue
+        name_counts[file.name] += 1
+        source = file.name if name_counts[file.name] == 1 else f"{file.name} ({name_counts[file.name]})"
         try:
-            inputs.append((file.name, parse_file(file.name, file.getvalue())))
+            inputs.append((source, parse_file(file.name, file.getvalue())))
         except Exception as exc:
-            issues.append(f"{file.name}: {exc}")
+            issues.append(f"{source}: {exc}")
+    # A source gets an opportunity to contribute before another consumes the cap.
+    from collections import deque
+    streams = deque()
     for source, records in inputs:
-        try:
+        def segments(records=records):
             for location, text in records:
                 for segment in split_paragraph(text):
-                    if len(segment) < 35:
-                        continue
-                    digest = hashlib.sha256(fingerprint(segment).encode()).hexdigest()
-                    if digest in seen:
-                        continue
-                    seen.add(digest)
-                    if len(passages) >= MAX_PASSAGES or total_chars + len(segment) > MAX_TOTAL_CHARS:
-                        issues.append("Input truncated at the processing limit; results reflect only retained passages.")
-                        return passages, list(dict.fromkeys(issues))
-                    passages.append(Passage(len(passages) + 1, source, location, segment))
-                    total_chars += len(segment)
+                    if len(segment) >= 35:
+                        yield location, segment
+        streams.append((source, iter(segments())))
+    seen_by_source = defaultdict(set)
+    total_chars = 0
+    while streams:
+        source, iterator = streams.popleft()
+        try:
+            location, segment = next(iterator)
+        except StopIteration:
+            continue
         except Exception as exc:
             issues.append(f"{source}: {type(exc).__name__}: {exc}")
+            continue
+        streams.append((source, iterator))
+        digest = hashlib.sha256(fingerprint(segment).encode()).hexdigest()
+        if digest in seen_by_source[source]:
+            continue
+        seen_by_source[source].add(digest)
+        if len(passages) >= MAX_PASSAGES or total_chars + len(segment) > MAX_TOTAL_CHARS:
+            issues.append("Input truncated at the processing limit; results reflect only retained passages. Source coverage may be incomplete.")
+            break
+        passages.append(Passage(len(passages) + 1, source, location, segment))
+        total_chars += len(segment)
     return passages, list(dict.fromkeys(issues))
 
 
@@ -266,52 +283,85 @@ def build_analysis(passages, profile):
                        "evidence": [int(i) for i in ids if W[i, t] > 0]})
     sources = sorted({p.source for p in passages})
     findings = []
-    assignments = np.argmax(W, axis=1)
-    # Topic co-activation generates evidence-backed leads. Avoid claiming
-    # that co-occurrence alone establishes the meaning of a relationship.
-    norm_w = W / np.maximum(W.sum(axis=1, keepdims=True), 1e-10)
+    # Topic associations: exceed corpus-specific baseline, then compare observed
+    # overlap with independent expectation. These are associations, not explanations.
+    from scipy.stats import fisher_exact
+    row_mass = W.sum(axis=1)
+    valid = (np.asarray(X.multiply(X).sum(axis=1)).ravel() > 1e-12) & (row_mass > 1e-12)
+    norm_w = np.divide(W, row_mass[:, None], out=np.zeros_like(W), where=row_mass[:, None] > 1e-12)
+    topic_threshold = max(0.16, 1.10 / topic_count)
+    active = (norm_w > topic_threshold) & valid[:, None]
+    n_valid = int(valid.sum())
     candidates = []
-    for a in range(topic_count):
-        for b in range(a + 1, topic_count):
-            both = np.minimum(norm_w[:, a], norm_w[:, b])
-            eligible = [int(i) for i in np.argsort(-both)
-                        if both[i] >= .13 and len(tokens(texts[i])) >= 20]
-            if len(eligible) < 4:
-                continue
-            top_a, top_b = set(topics[a]["terms"][:5]), set(topics[b]["terms"][:5])
-            if len(top_a & top_b) >= 2:
-                continue
-            selected = diverse_evidence(eligible, X, passages, 4)
-            if len(selected) < 3:
-                continue
-            # Distinctiveness rewards balanced theme coactivation while
-            # penalizing generic, globally dominant topic pairs.
-            support = len(eligible)
-            genericity = (topics[a]["support"] + topics[b]["support"]) / max(1, 2*len(texts))
-            score = float(np.mean([both[i] for i in selected])) * math.log1p(support) / (1 + 2*genericity)
-            candidates.append((score, a, b, selected, support))
-    candidates.sort(reverse=True)
-    for score, a, b, selected, count in candidates[:5]:
+    if n_valid >= 8:
+        for a in range(topic_count):
+            for b in range(a + 1, topic_count):
+                top_a, top_b = set(topics[a]["terms"][:5]), set(topics[b]["terms"][:5])
+                if len(top_a & top_b) >= 2:
+                    continue
+                a_mask, b_mask = active[:, a], active[:, b]
+                pair = a_mask & b_mask
+                na, nb, nab = int(a_mask.sum()), int(b_mask.sum()), int(pair.sum())
+                if nab < 4 or na == 0 or nb == 0:
+                    continue
+                expected = na * nb / n_valid
+                lift = nab / max(expected, 1e-12)
+                if lift <= 1.15:
+                    continue
+                table = [[nab, na - nab], [nb - nab, n_valid - na - nb + nab]]
+                if min(table[1]) < 0:
+                    continue
+                _, pval = fisher_exact(table, alternative="greater")
+                eligible = [int(i) for i in np.where(pair)[0] if len(tokens(texts[i])) >= 20]
+                if len(eligible) < 4:
+                    continue
+                eligible.sort(key=lambda i: min(norm_w[i, a], norm_w[i, b]), reverse=True)
+                selected = diverse_evidence(eligible, X, passages, 4)
+                if len(selected) < 2:
+                    continue
+                source_count = len({passages[i].source for i in eligible})
+                # Prefer distinctive, repeated associations without conflating p with importance.
+                score = math.log1p(lift) * math.log1p(nab) * (1 + .12 * math.log1p(source_count))
+                candidates.append({"score": score, "a": a, "b": b, "selected": selected,
+                                   "support": nab, "expected": expected, "lift": lift,
+                                   "p": pval, "source_count": source_count})
+    # Benjamini-Hochberg adjustment across all evaluated topic pairs.
+    m = topic_count * (topic_count - 1) // 2
+    ordered = sorted(candidates, key=lambda c: c["p"])
+    running = 1.0
+    for rank in range(len(ordered) - 1, -1, -1):
+        c = ordered[rank]
+        running = min(running, c["p"] * m / (rank + 1))
+        c["q"] = min(1.0, running)
+    candidates.sort(key=lambda c: c["score"], reverse=True)
+    for c in candidates[:5]:
+        a, b, selected = c["a"], c["b"], c["selected"]
         left, right = topics[a], topics[b]
         label_a, label_b = ", ".join(left["terms"][:2]), ", ".join(right["terms"][:2])
         findings.append({"kind": "Evidence connection",
                          "title": f"Investigate: {label_a} / {label_b}",
                          "summary": relationship_brief(left, right, passages, selected),
-                         "evidence": selected[:3], "source_count": len({passages[i].source for i in selected}),
-                         "strength": min(1., score), "cooccurrences": count,
+                         "evidence": selected[:3], "source_count": c["source_count"],
+                         "strength": c["score"], "cooccurrences": c["support"],
+                         "diagnostic": f"Observed in {c['support']} passages (expected {c['expected']:.1f} under independence); lift {c['lift']:.2f}; adjusted p {c['q']:.3g}. Association only, not semantic validation.",
                          "caution": "Source quotations are observations, not a validated synthesis. Use optional AI interpretation for a proposed explanation."})
     # Basic themes remain accessible under Explore, not as discoveries.
     # Keep unusual passages as exploratory leads, not conclusions. Suppress fragments.
     # Sparse neighbor similarity avoids constructing a large dense NxN matrix.
-    neighbors = (X @ X.T).tocsr()
-    density = (np.asarray(neighbors.sum(axis=1)).ravel() - 1) / max(1, len(passages) - 1)
+    centroid = np.asarray(X.sum(axis=0)).ravel()
+    row_sq = np.asarray(X.multiply(X).sum(axis=1)).ravel()
+    density = np.asarray(X @ centroid).ravel() - row_sq
+    density = np.maximum(density / max(1, len(passages) - 1), 0)
+    density[row_sq < 1e-12] = np.inf
+    finite_density = density[np.isfinite(density)]
+    unusual_cutoff = float(np.percentile(finite_density, 15)) if len(finite_density) >= 10 else -1
     for idx in np.argsort(density):
         i = int(idx)
         if sum(f["kind"] == "Unusual language" for f in findings) >= 2:
             break
         if len(tokens(passages[i].text)) < 35 or len(passages[i].text) < 180:
             continue
-        if density[i] >= np.median(density) * .65:
+        if density[i] >= unusual_cutoff:
             break
         # Distinctive passages that clearly connect to an existing lead are
         # better investigated as context than presented as independent findings.
@@ -336,7 +386,8 @@ def build_analysis(passages, profile):
     findings = sorted(unique, key=lambda f: (priority[f["kind"]], -f["strength"]))
     return {"passages": passages, "profile": profile, "topics": topics,
             "findings": findings, "terms": common, "X": X, "vectorizer": vec,
-            "sources": sources, "W": W}
+            "sources": sources, "W": W, "pid_to_idx": {p.pid: i for i, p in enumerate(passages)},
+            "diagnostics": {"zero_vectors": int((~valid).sum()), "topic_threshold": topic_threshold}}
 
 
 def evidence_view(analysis, ids, show_heading=True):
@@ -345,7 +396,7 @@ def evidence_view(analysis, ids, show_heading=True):
         p = passages[int(i)]
         if show_heading:
             st.caption(f"Evidence {p.pid} · {p.source} · {p.location}")
-        st.write(p.text)
+        st.text(p.text)
 
 
 def search_evidence(analysis, query, n=6):
@@ -359,7 +410,7 @@ def search_evidence(analysis, query, n=6):
 
 def ai_available():
     try:
-        return bool(st.secrets.get("OPENAI_API_KEY"))
+        return bool(st.secrets.get("ENABLE_AI", False)) and bool(st.secrets.get("OPENAI_API_KEY"))
     except Exception:
         return False
 
@@ -444,9 +495,11 @@ def interpreted_report(analysis, interpretations):
 def export_report(analysis):
     rows = ["# Signal Foundry v4 · Discovery Report", "", f"Profile: {analysis['profile']}",
             f"Passages: {len(analysis['passages'])}; sources: {len(analysis['sources'])}",
+            "", f"Version: {APP_VERSION}; zero-vocabulary passages: {analysis['diagnostics']['zero_vectors']}",
             "", "Findings are exploratory leads, not verified conclusions. Optional AI interpretations are separate and require explicit consent.", ""]
     for idx, finding in enumerate(analysis["findings"], 1):
         rows += [f"## {idx}. {finding['title']} ({finding['kind']})", "", finding["summary"],
+                 "", finding.get("diagnostic", ""),
                  "", f"Caution: {finding['caution']}", ""]
         for i in finding["evidence"]:
             p = analysis["passages"][i]
@@ -460,6 +513,8 @@ def main():
     st.caption("Discover patterns. Examine evidence. Investigate deeper.")
     if "analysis" not in st.session_state:
         st.session_state.analysis = None
+    if "analysis_issues" not in st.session_state:
+        st.session_state.analysis_issues = []
     with st.sidebar:
         st.header("Input")
         profile = st.selectbox("Analysis profile", list(PROFILES), help="Profiles guide interpretation; they do not exclude findings.")
@@ -471,6 +526,7 @@ def main():
         if st.session_state.analysis:
             if st.button("Clear analysis", use_container_width=True):
                 st.session_state.analysis = None
+                st.session_state.analysis_issues = []
                 st.session_state.interpretations = []
                 st.rerun()
         st.divider()
@@ -481,15 +537,18 @@ def main():
         else:
             with st.spinner("Extracting evidence and analyzing patterns..."):
                 passages, issues = make_passages(files or [], pasted)
-                for issue in issues:
-                    st.warning(issue)
+                st.session_state.analysis_issues = issues
                 try:
                     analysis = build_analysis(passages, profile)
                     st.session_state.analysis = analysis
                     st.session_state.interpretations = []
+                    st.session_state.discovery_ai_consent = False
+                    st.session_state.ai_consent = False
                 except Exception as exc:
                     st.session_state.analysis = None
                     st.error(f"Unable to analyze this input: {exc}")
+    for issue in st.session_state.analysis_issues:
+        st.warning(issue)
     analysis = st.session_state.analysis
     if not analysis:
         st.info("Upload files or paste text, then select **Analyze and discover**.")
@@ -503,15 +562,20 @@ def main():
     b.metric("Sources", len(analysis["sources"]))
     c.metric("Discovery leads", len(analysis["findings"]))
     st.caption("Exploratory analysis. Topic overlap is not proof of a meaningful relationship; the application does not claim to verify contradictions.")
+    with st.expander("Analysis diagnostics"):
+        st.write(f"Zero-vocabulary passages excluded from topic associations: {analysis['diagnostics']['zero_vectors']}")
+        st.write(f"Topic activation threshold: {analysis['diagnostics']['topic_threshold']:.3f}")
     tab_discover, tab_explore, tab_ask = st.tabs(["Discover", "Explore", "Ask"])
     with tab_discover:
         st.subheader("Discovery leads")
         st.caption("Evidence is selected across the source. Computational leads are not semantic conclusions or verified contradictions.")
         if not analysis["findings"]:
-            st.info("No sufficiently supported candidate findings were detected.")
+            st.info("No topic pairs exceeded the association and evidence thresholds. This is a valid result, not a processing failure. Explore still shows the underlying themes and source passages.")
         for idx, finding in enumerate(analysis["findings"], 1):
             with st.expander(f"{idx}. [{finding['kind']}] {finding['title']}", expanded=idx <= 3):
                 st.write(finding["summary"])
+                if finding.get("diagnostic"):
+                    st.caption(finding["diagnostic"])
                 st.caption(f"Evidence from {finding['source_count']} source(s). {finding['caution']}")
                 evidence_view(analysis, finding["evidence"])
         if ai_available():
@@ -519,6 +583,8 @@ def main():
             st.subheader("Optional deeper interpretation")
             st.caption("A language model can propose explanations from selected evidence, but its conclusions require your review.")
             st.warning("This sends selected source excerpts to the configured external AI provider. Do not use for confidential material without authorization.")
+            selected_text = [analysis["passages"][i].text[:1050] for f in analysis["findings"] if f["kind"] == "Evidence connection" for i in f["evidence"]]
+            st.caption(f"AI transmission preview: {len(selected_text)} excerpts, approximately {sum(map(len, selected_text)):,} source characters.")
             consent = st.checkbox("I authorize sending the selected excerpts for interpretation", key="discovery_ai_consent")
             if st.button("Synthesize discoveries with AI", disabled=not consent):
                 try:
@@ -530,7 +596,7 @@ def main():
                 with st.expander("AI hypothesis: " + item["title"], expanded=True):
                     st.write(item["interpretation"])
                     st.caption("Limitation: " + item["limitation"])
-                    evidence_view(analysis, [pid - 1 for pid in item["evidence_ids"]])
+                    evidence_view(analysis, [analysis["pid_to_idx"][pid] for pid in item["evidence_ids"] if pid in analysis["pid_to_idx"]])
         else:
             st.caption("Deeper AI interpretation is optional and not configured. Computational discovery requires no API key.")
         st.download_button("Download discovery report (.md)", interpreted_report(analysis, st.session_state.get("interpretations", [])),
@@ -569,11 +635,12 @@ def main():
                         evidence_view(analysis, [i])
                 if ai_available():
                     st.warning("Optional AI interpretation sends the displayed excerpts and question to the configured external AI provider. Do not enable for confidential material unless authorized.")
+                    st.caption(f"AI transmission preview: {len(matches)} excerpts, approximately {sum(len(passages[i].text[:1100]) for i, _ in matches):,} source characters.")
                     consent = st.checkbox("I authorize sending these excerpts to the configured AI provider", key="ai_consent")
                     if st.button("Interpret selected evidence with AI", disabled=not consent):
                         try:
                             with st.spinner("Interpreting the retrieved evidence..."):
-                                st.markdown(ask_ai(analysis, question, matches))
+                                st.text(ask_ai(analysis, question, matches))
                         except Exception as exc:
                             st.error(f"AI request failed: {type(exc).__name__}: {exc}")
                 else:
