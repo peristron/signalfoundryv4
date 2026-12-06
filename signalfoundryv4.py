@@ -20,7 +20,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.5.9"
+APP_VERSION = "4.6.0"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -859,6 +859,186 @@ def predicate_divergence_leads(passages, max_leads=2):
                      "promoted": len(results)}
 
 
+# Statement-first discovery. NMF still supplies exploratory context, but no
+# longer defines the primary unit of discovery. This bounded English pattern
+# extractor does not claim full grammatical parsing or semantic entailment.
+RELATION_PATTERN = re.compile(
+    r"^(?P<subject>(?:(?:the|a|an|our|their|this|these)\s+)?"
+    r"[A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,3}?)"
+    r"\s+(?P<verb>does\s+not\s+|do\s+not\s+|did\s+not\s+|"
+    r"cannot\s+|can't\s+|must\s+|may\s+|might\s+|should\s+|"
+    r"can\s+|could\s+|will\s+|would\s+)?"
+    r"(?P<relation>causes?|prevents?|requires?|improves?|reduces?|"
+    r"increases?|delays?|supports?|blocks?|enables?|limits?|"
+    r"produces?|creates?|depends\s+on|leads\s+to|results\s+in|"
+    r"is|are|was|were|remains?|becomes?)\s+"
+    r"(?P<object>[A-Za-z][^;.!?]{4,170})", re.I)
+CLAIM_VERB_ROOTS = {
+    'causes': 'cause', 'prevents': 'prevent', 'requires': 'require',
+    'improves': 'improve', 'reduces': 'reduce', 'increases': 'increase',
+    'delays': 'delay', 'supports': 'support', 'blocks': 'block',
+    'enables': 'enable', 'limits': 'limit', 'produces': 'produce',
+    'creates': 'create', 'depends on': 'depend on', 'leads to': 'lead to',
+    'results in': 'result in', 'is': 'be', 'are': 'be', 'was': 'be',
+    'were': 'be', 'remains': 'remain', 'becomes': 'become',
+}
+CLAIM_OPENERS = re.compile(r'^(?:however|meanwhile|instead|nevertheless|overall|in contrast|conversely|therefore|yet|but|also|today|currently)\s*,\s*', re.I)
+CLAIM_BAD_START = {'i', 'you', 'he', 'she', 'it', 'we', 'they', 'there', 'here',
+                   'when', 'where', 'which', 'who', 'what', 'that', 'because',
+                   'if', 'and', 'or', 'but', 'so', 'as', 'although', 'while'}
+CLAIM_GENERIC_SUBJECT = {'people', 'things', 'one', 'someone', 'something',
+                         'time', 'part', 'way', 'case'}
+CLAIM_OPPOSITE_RELATIONS = {
+    frozenset(('increase', 'reduce')),
+    frozenset(('improve', 'delay')),
+    frozenset(('enable', 'prevent')),
+    frozenset(('support', 'block')),
+    frozenset(('create', 'prevent')),
+}
+CLAIM_OPPOSITE_ATTRIBUTES = {
+    frozenset(('available', 'unavailable')),
+    frozenset(('reliable', 'unreliable')),
+    frozenset(('effective', 'ineffective')),
+    frozenset(('safe', 'unsafe')),
+    frozenset(('stable', 'unstable')),
+    frozenset(('fast', 'slow')),
+    frozenset(('open', 'closed')),
+    frozenset(('required', 'optional')),
+    frozenset(('possible', 'impossible')),
+    frozenset(('centralized', 'decentralized')),
+}
+
+
+def _claim_tokens(text):
+    return {word for word in re.findall(r'[a-z]{3,}', text.lower())
+            if word not in STOP and word not in {'usually', 'sometimes', 'often', 'always'}}
+
+
+def _extract_statement(sentence):
+    """Extract an explicit clause with a named subject, predicate, and object."""
+    sentence = clean_text(sentence)
+    if len(sentence) < 27 or len(sentence) > 500 or _ocr_risk(sentence):
+        return None
+    clause = CLAIM_OPENERS.sub('', sentence)
+    match = RELATION_PATTERN.match(clause)
+    if not match:
+        return None
+    subject = _subject_key(match.group('subject'))
+    if (not subject or len(subject) < 4 or len(subject.split()) > 4
+            or subject.split()[0] in CLAIM_BAD_START
+            or subject in CLAIM_GENERIC_SUBJECT):
+        return None
+    relation = match.group('relation').lower().strip()
+    relation = CLAIM_VERB_ROOTS.get(relation, relation.rstrip('s'))
+    obj = clean_text(match.group('object'))
+    # Keep only the first complete independent clause when possible.
+    obj = re.split(r'\s*[;,]\s*|\s+\b(?:however|whereas|although|but)\b\s+', obj, maxsplit=1, flags=re.I)[0].strip()
+    if len(obj) < 7 or len(obj.split()) > 26:
+        return None
+    auxiliary = clean_text(match.group('verb') or '').lower()
+    negative = bool(re.search(r'\b(?:not|cannot|never|no longer)\b|can\'t', auxiliary))
+    modal = ('conditional' if re.search(r'\b(?:if|unless|provided that)\b', sentence, re.I)
+             else 'qualified' if auxiliary in {'may', 'might', 'can', 'could', 'would'}
+             else 'required' if auxiliary in {'must', 'should'} else 'stated')
+    attribution = bool(re.search(r'["“”]|\b(?:said|replied|argued|claimed|according to)\b', sentence, re.I))
+    return {'subject': subject, 'relation': relation, 'object': obj,
+            'negative': negative, 'modal': modal, 'attributed': attribution,
+            'sentence': sentence, 'words': _claim_tokens(obj)}
+
+
+def _statement_relation(a, b):
+    """Return a verifiable *wording* contrast, not semantic contradiction."""
+    aw, bw = a['words'], b['words']
+    overlap = len(aw & bw) / max(1, min(len(aw), len(bw)))
+    if a['relation'] == b['relation'] and overlap >= .44:
+        if a['negative'] != b['negative']:
+            return 'opposite grammatical polarity', 3.0 + overlap
+        if a['modal'] != b['modal'] and 'conditional' in (a['modal'], b['modal']):
+            return 'conditional versus unqualified wording', 2.0 + overlap
+        if a['modal'] != b['modal'] and 'qualified' in (a['modal'], b['modal']):
+            return 'qualified versus unqualified wording', 1.7 + overlap
+    if frozenset((a['relation'], b['relation'])) in CLAIM_OPPOSITE_RELATIONS and overlap >= .5:
+        return 'opposing action verbs with shared object vocabulary', 2.4 + overlap
+    if a['relation'] == b['relation'] == 'be':
+        if any(frozenset((x, y)) in CLAIM_OPPOSITE_ATTRIBUTES for x in aw for y in bw):
+            return 'opposing descriptive attributes', 2.6
+    return '', 0
+
+
+def statement_first_leads(passages, max_leads=4):
+    """Compare explicit subject-predicate-object observations across the text.
+
+    Uses evidence-led groups, not NMF pairings. Different propositions are
+    surfaced only with specific contrast cues or repeated related assertions.
+    """
+    by_subject = defaultdict(list)
+    scanned = extracted = ignored_attribution = 0
+    for i, p in enumerate(passages):
+        if evidence_completeness(p.text) < .55:
+            continue
+        for sentence in _sentences(p.text):
+            scanned += 1
+            observation = _extract_statement(sentence)
+            if not observation:
+                continue
+            extracted += 1
+            if observation['attributed']:
+                ignored_attribution += 1
+                continue
+            by_subject[observation['subject']].append((i, observation))
+    scored = []
+    checked_pairs = 0
+    for subject, observations in by_subject.items():
+        if len(observations) < 2 or len(observations) > 80:
+            continue
+        for x, (i, a) in enumerate(observations):
+            for j, b in observations[x + 1:]:
+                if i == j or passages[i].source == passages[j].source and abs(passages[i].ordinal - passages[j].ordinal) < 3:
+                    continue
+                checked_pairs += 1
+                relation, value = _statement_relation(a, b)
+                if not relation:
+                    continue
+                if _ocr_risk(a['sentence']) or _ocr_risk(b['sentence']):
+                    continue
+                scored.append((value, subject, relation, i, j, a, b))
+    scored.sort(key=lambda v: (-v[0], v[1], v[3], v[4]))
+    results = []
+    used_subjects = set()
+    used_evidence = set()
+    for value, subject, contrast, i, j, a, b in scored:
+        if len(results) >= max_leads:
+            break
+        if subject in used_subjects or (i, j) in used_evidence:
+            continue
+        used_subjects.add(subject)
+        used_evidence.add((i, j))
+        results.append({
+            'kind': 'Statement comparison',
+            'title': f'Compare assertions about "{subject}"',
+            'summary': (f'Two separated passages make explicitly worded assertions about '
+                        f'"{subject}" with {contrast}. This is an observable difference '
+                        'in wording; context, scope, time, or attribution may explain it.'),
+            'evidence': [i, j], 'source_count': len({passages[i].source, passages[j].source}),
+            'strength': value,
+            'diagnostic': 'Statement-first comparison of subject, relation, object, negation and modality; independent of topic modeling.',
+            'caution': ('Automated extraction is incomplete and English-focused. Opposing words or '
+                        'grammatical polarity do not prove factual contradiction; review source context.'),
+            'statement_details': [
+                {'pid': passages[k].pid, 'subject': item['subject'],
+                 'relation': item['relation'], 'object': item['object'],
+                 'negated': item['negative'], 'modality': item['modal'],
+                 'sentence': item['sentence']}
+                for k, item in ((i, a), (j, b))],
+        })
+    stats = {'sentences_scanned': scanned, 'statements_extracted': extracted,
+             'attribution_excluded': ignored_attribution,
+             'subjects_with_multiple_assertions': sum(len(v) >= 2 for v in by_subject.values()),
+             'pairs_compared': checked_pairs, 'contrasts_detected': len(scored),
+             'promoted': len(results)}
+    return results, stats
+
+
 def _evidence_bridge(passages, selected, left, right):
     """An observable recurring word in distinct selected passages, if any.
 
@@ -966,13 +1146,20 @@ def build_analysis(passages, profile):
     # Discourse observations are promoted only with multiple separated examples.
     # Preserve the existing topic and framing leads as independent baselines.
     discourse = discourse_leads(passages, topics, pairs, max_leads=2)
-    predicates, predicate_stats = predicate_divergence_leads(passages, max_leads=2)
-    # Keep predicate observations distinct from NMF and discourse evidence.
-    # Reserve room for the established baseline rather than forcing new leads.
-    findings = predicates + discourse[:1] + cross_context_leads(passages, X, vec, max_leads=1)
+    statements, statement_stats = statement_first_leads(passages, max_leads=3)
+    # Structural observations lead; lexical topic overlaps never define the whole report.
+    findings = statements[:]
+    legacy = (predicate_divergence_leads(passages, max_leads=1)[0] +
+              discourse[:1] + cross_context_leads(passages, X, vec, max_leads=1))
+    for lead in legacy:
+        if len(findings) >= 3:
+            break
+        if not any(len(set(lead['evidence']) & set(item['evidence'])) >= 2 for item in findings):
+            findings.append(lead)
+    predicate_stats = predicate_divergence_leads(passages, max_leads=1)[1]
     used_topics = Counter()
     for pair in candidates:
-        if len(findings) >= 5:
+        if len(findings) >= 4 or sum(f["kind"] == "Evidence connection" for f in findings) >= 2:
             break
         a, b = pair["a"], pair["b"]
         # Prevent one ubiquitous topic from monopolizing every lead.
@@ -1056,7 +1243,7 @@ def build_analysis(passages, profile):
                             "topic_threshold": threshold,
                             "evaluated_pairs": len(pairs),
                             "eligible_pairs": len(candidates),
-                            "pair_rows": pair_rows, "predicate": predicate_stats}}
+                            "pair_rows": pair_rows, "predicate": predicate_stats, "statements": statement_stats}}
 
 
 def evidence_view(analysis, ids, show_heading=True):
@@ -1376,7 +1563,7 @@ def synthesis_package(analysis):
     not automatically counterevidence or substantive discoveries.
     """
     leads = [f for f in analysis["findings"]
-             if f["kind"] in ("Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
+             if f["kind"] in ("Statement comparison", "Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
     mode = "connections" if leads else "themes"
     if not leads:
         for t, topic in enumerate(analysis["topics"]):
@@ -1778,12 +1965,17 @@ def export_report(analysis):
             "", f"Version: {APP_VERSION}; zero-vocabulary passages: {analysis['diagnostics']['zero_vectors']}",
             "", "Findings are exploratory leads, not verified conclusions. Optional AI interpretations are separate and require explicit consent.",
             "Statistical overlap measures are descriptive; normalized NMF topics are not independent, and lift must not be interpreted as relationship significance.",
-            "Predicate comparisons, cross-context framing, and sentence-local discourse cues are pattern observations, not proven contradictions, causality, or authorial opinions.",
-            "Excerpts have conservative OCR/whitespace normalization; source locations may span adjacent input records when sentences were joined.", ""]
+            "Statement comparisons, predicate comparisons, and discourse cues are pattern observations, not proven contradictions, causality, or authorial opinions.",
+            "Excerpts have conservative OCR/whitespace normalization; source locations may span adjacent input records when sentences were joined.",
+            "Statement-first diagnostics: " + str(analysis["diagnostics"].get("statements", {})), ""]
     for idx, finding in enumerate(analysis["findings"], 1):
         rows += [f"## {idx}. {finding['title']} ({finding['kind']})", "", finding["summary"],
                  "", finding.get("diagnostic", ""),
                  "", f"Caution: {finding['caution']}", ""]
+        if finding.get("statement_details"):
+            for detail in finding["statement_details"]:
+                rows += [f"Statement in evidence [{detail['pid']}]: subject={detail['subject']}; relation={detail['relation']}; object={detail['object']}; modality={detail['modality']}; negated={detail['negated']}",
+                         "Observed sentence: " + detail["sentence"], ""]
         if finding.get("predicate_details"):
             for detail in finding["predicate_details"]:
                 rows += [f"Predicate in evidence [{detail['pid']}]: subject={detail['subject']}; predicate={detail['predicate']}; modality={detail['modality']}; negated={detail['negated']}",
@@ -1923,6 +2115,8 @@ def main():
         st.write(f"Topic pairs examined: {analysis['diagnostics']['evaluated_pairs']}; evidence-eligible pairs: {analysis['diagnostics']['eligible_pairs']}")
         st.write(f"Cross-context framing leads: {sum(f['kind'] == 'Different framing' for f in analysis['findings'])}")
         st.write(f"Discourse-cue leads: {sum(f['kind'] == 'Discourse cue' for f in analysis['findings'])}")
+        statement_stats = analysis["diagnostics"].get("statements", {})
+        st.write(f"Statement-first diagnostics: {statement_stats.get('statements_extracted', 0)} explicit statements; {statement_stats.get('subjects_with_multiple_assertions', 0)} recurring subjects; {statement_stats.get('pairs_compared', 0)} pairs checked; {statement_stats.get('contrasts_detected', 0)} contrasted pairs; {statement_stats.get('promoted', 0)} promoted leads. Attribution exclusions: {statement_stats.get('attribution_excluded', 0)}.")
         predicate_stats = analysis["diagnostics"].get("predicate", {})
         st.write(f"Predicate observations scanned: {predicate_stats.get('observations', 0)}; candidate comparisons: {predicate_stats.get('candidate_pairs', 0)}; promoted leads: {predicate_stats.get('promoted', 0)}")
         st.caption("*Expected overlap and lift assume independent topic activations. Normalized NMF topics are not independent. These columns explain the prior v4.3 screening behavior; they are **not** significance tests or proof of a relationship.")
@@ -1985,15 +2179,18 @@ def main():
             st.info("Deeper synthesis is optional. Select an AI provider and enter its API key in the sidebar, or configure an enabled deployer key. The computational analysis requires no key.")
         st.divider()
         st.subheader("Computational discovery leads")
-        st.caption("Evidence is selected across the source. Framing and topic patterns are observable language clues, not automatically verified semantic conclusions.")
+        st.caption("Statement-first comparisons are primary. Lexical topics provide secondary context, not proof of meaningful relationships.")
         if not analysis["findings"]:
-            st.info("No topic pairs had enough distinct supporting passages to form a useful lead. Explore still shows the underlying themes and source passages.")
+            st.info("No statements or topic connections qualified as leads. Explore still shows the underlying themes and source passages.")
         for idx, finding in enumerate(analysis["findings"], 1):
             with st.expander(f"{idx}. [{finding['kind']}] {finding['title']}", expanded=idx <= 3):
                 st.write(finding["summary"])
                 if finding.get("diagnostic"):
                     st.caption(finding["diagnostic"])
                 st.caption(f"Evidence from {finding['source_count']} source(s). {finding['caution']}")
+                for detail in finding.get("statement_details", []):
+                    st.caption(f"Observed statement [{detail['pid']}]: {detail['subject']} / {detail['relation']} / {detail['object']} ({detail['modality']}; {'negated' if detail['negated'] else 'affirmative'})")
+                    st.text(detail['sentence'])
                 for detail in finding.get("predicate_details", []):
                     st.caption(f"Observed assertion in evidence [{detail['pid']}]: "
                                f"{detail['modality']}; "
