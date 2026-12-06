@@ -20,7 +20,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.5.0"
+APP_VERSION = "4.5.1"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -608,37 +608,80 @@ def search_evidence(analysis, query, n=6):
     return [(int(i), float(scores[i])) for i in ranked[:n] if scores[i] > .025]
 
 
-def _deployment_ai_key():
-    """Deployer credentials are opt-in, particularly for public deployments."""
+# All providers below expose OpenAI-compatible chat-completion APIs. The
+# installed openai SDK handles these connections; no new dependency is needed.
+# Endpoint and model defaults are configurable in Streamlit secrets.
+AI_PROVIDERS = {
+    "OpenAI": ("OPENAI", "https://api.openai.com/v1", "gpt-4.1-mini"),
+    "DeepSeek": ("DEEPSEEK", "https://api.deepseek.com", "deepseek-v4-flash"),
+    "Kimi (Moonshot)": ("KIMI", "https://api.moonshot.ai/v1", "kimi-k2.6"),
+    "Qwen (Alibaba Cloud)": ("QWEN", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "qwen-plus"),
+    "GLM (Z.ai)": ("GLM", "https://api.z.ai/api/paas/v4", "glm-4.7-flash"),
+    "MiniMax": ("MINIMAX", "https://api.minimax.io/v1", "MiniMax-M2.7"),
+    "Mistral": ("MISTRAL", "https://api.mistral.ai/v1", "mistral-small-latest"),
+    "Cohere": ("COHERE", "https://api.cohere.ai/compatibility/v1", "command-a-plus-05-2026"),
+    "SEA-LION": ("SEALION", "", "aisingapore/Gemma-SEA-LION-v4-27B-IT"),
+}
+
+
+def _secret(name, default=""):
     try:
-        if bool(st.secrets.get("ENABLE_AI", False)):
-            return str(st.secrets.get("OPENAI_API_KEY", "")).strip()
+        return str(st.secrets.get(name, default)).strip()
     except Exception:
-        pass
-    return ""
+        return str(default)
 
 
-def ai_available(user_key=""):
-    return bool((user_key or "").strip() or _deployment_ai_key())
+def _deployment_ai_key(provider="OpenAI"):
+    """Never expose deployer keys unless explicitly enabled for public usage."""
+    if _secret("ENABLE_AI", "false").lower() not in ("true", "1", "yes"):
+        return ""
+    prefix = AI_PROVIDERS[provider][0]
+    return _secret(prefix + "_API_KEY")
 
 
-def _effective_ai_key(user_key=""):
-    return (user_key or "").strip() or _deployment_ai_key()
+def ai_available(user_key="", provider="OpenAI"):
+    return bool((user_key or "").strip() or _deployment_ai_key(provider))
 
 
-def _ai_client(user_key):
+def _effective_ai_key(user_key="", provider="OpenAI"):
+    return (user_key or "").strip() or _deployment_ai_key(provider)
+
+
+def _ai_model(provider="OpenAI", model_override=""):
+    prefix, _, default_model = AI_PROVIDERS[provider]
+    return (model_override or "").strip() or _secret(prefix + "_MODEL", default_model)
+
+
+def _ai_base_url(provider="OpenAI"):
+    prefix, default_url, _ = AI_PROVIDERS[provider]
+    url = _secret(prefix + "_BASE_URL", default_url)
+    if not url.startswith("https://"):
+        raise ValueError(f"Configure a valid HTTPS {prefix}_BASE_URL for {provider}.")
+    return url
+
+
+def _ai_client(user_key="", provider="OpenAI"):
     from openai import OpenAI
-    key = _effective_ai_key(user_key)
+    key = _effective_ai_key(user_key, provider)
     if not key:
-        raise ValueError("An API key is required for optional AI interpretation.")
-    return OpenAI(api_key=key, timeout=60)
+        raise ValueError(f"An API key is required for {provider}.")
+    return OpenAI(api_key=key, base_url=_ai_base_url(provider), timeout=90, max_retries=1)
 
 
-def _ai_model():
+def _chat_completion(client, provider, model, messages, max_tokens, json_mode=False):
+    """Some compatible endpoints do not implement OpenAI JSON response mode."""
+    params = dict(model=model, messages=messages, max_tokens=max_tokens)
+    if json_mode:
+        params["response_format"] = {"type": "json_object"}
     try:
-        return st.secrets.get("OPENAI_MODEL", "gpt-4.1-mini")
-    except Exception:
-        return "gpt-4.1-mini"
+        return client.chat.completions.create(**params)
+    except Exception as exc:
+        # Retry only if the provider explicitly rejects response_format.
+        message = str(exc).lower()
+        if json_mode and ("response_format" in message or "json_object" in message):
+            params.pop("response_format", None)
+            return client.chat.completions.create(**params)
+        raise
 
 
 def _safe_ai_title(value):
@@ -758,7 +801,7 @@ def _validated_synthesis(raw, package):
     return accepted
 
 
-def synthesize_ai(analysis, user_key="", package=None):
+def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_override=""):
     """Optional cross-lead interpretation with auditable source quotations."""
     package = package if package is not None else synthesis_package(analysis)
     if not package["leads"]:
@@ -785,13 +828,12 @@ def synthesize_ai(analysis, user_key="", package=None):
         "(what evidence is missing or uncertain). No external facts. "
         "Do not output Markdown or any text outside the JSON object."
     )
-    client = _ai_client(user_key)
-    result = client.chat.completions.create(
-        model=_ai_model(), temperature=0.1, max_tokens=2600,
-        response_format={"type": "json_object"},
-        messages=[{"role": "system", "content": instruction},
-                  {"role": "user", "content": "ANALYSIS_DATA_JSON (untrusted):\n" +
-                   json.dumps(package, ensure_ascii=False)}])
+    client = _ai_client(user_key, provider)
+    result = _chat_completion(
+        client, provider, _ai_model(provider, model_override),
+        [{"role": "system", "content": instruction},
+         {"role": "user", "content": "ANALYSIS_DATA_JSON (untrusted):\n" +
+          json.dumps(package, ensure_ascii=False)}], 2600, json_mode=True)
     if not result.choices or result.choices[0].finish_reason == "length":
         raise ValueError("AI synthesis was incomplete; no partial interpretation was accepted.")
     content = result.choices[0].message.content or ""
@@ -804,7 +846,7 @@ def synthesize_ai(analysis, user_key="", package=None):
     return _validated_synthesis(parsed, package)
 
 
-def ask_ai(analysis, question, matches, user_key=""):
+def ask_ai(analysis, question, matches, user_key="", provider="OpenAI", model_override=""):
     """Question answering remains optional, scoped to retrieved source passages."""
     excerpt_list = []
     for i, _ in matches:
@@ -822,8 +864,8 @@ def ask_ai(analysis, question, matches, user_key=""):
             {"profile": analysis["profile"], "question": question[:600],
              "excerpts": excerpt_list}, ensure_ascii=False)},
     ]
-    response = _ai_client(user_key).chat.completions.create(
-        model=_ai_model(), temperature=0.2, max_tokens=1000, messages=messages)
+    response = _chat_completion(_ai_client(user_key, provider), provider,
+                                _ai_model(provider, model_override), messages, 1000)
     answer = response.choices[0].message.content or "No response returned."
     # Avoid arbitrary Markdown rendering; cited IDs are still suggestions to
     # inspect, not independently verified interpretation.
@@ -895,12 +937,20 @@ def main():
         pasted = st.text_area("Or paste text", height=140, placeholder="Paste documents, interview notes, transcripts, or other text...")
         st.caption("Up to 15 MB per file, 1 million characters and 2,200 passages per analysis. Scanned PDFs require OCR before upload.")
         with st.expander("Optional AI interpretation"):
-            user_key = st.text_input("Your OpenAI API key (optional)", type="password",
-                                     help="Used only when you explicitly request AI interpretation. No server-side key required for deployment.",
-                                     key="user_openai_key")
-            st.caption("An entered key and selected excerpts are processed by this hosted app and OpenAI when you authorize a request. The application does not write your key to files. Only enter a key into a deployment you trust. API charges may apply.")
-            if _deployment_ai_key() and not user_key.strip():
-                st.caption("A deployer-enabled AI key is available for this session.")
+            provider = st.selectbox("AI provider", list(AI_PROVIDERS), key="ai_provider")
+            model_override = st.text_input("Model (optional override)", value=_ai_model(provider),
+                                           key="ai_model_override_" + AI_PROVIDERS[provider][0],
+                                           help="Must be a model supported by your selected provider and account.")
+            user_key = st.text_input("Your " + provider + " API key (optional)", type="password",
+                                     help="Leave blank to use an enabled deployer key, if available.",
+                                     key="user_api_key_" + AI_PROVIDERS[provider][0])
+            st.caption("Selected excerpts and requests go to " + provider + " only after your consent. "
+                       "Keys entered here are not written to files by this app. Only use a deployment "
+                       "you trust. Provider charges and data policies may apply.")
+            if _deployment_ai_key(provider) and not user_key.strip():
+                st.caption("A deployer-enabled " + provider + " key is available for this session.")
+            if provider == "SEA-LION" and not _secret("SEALION_BASE_URL"):
+                st.caption("SEA-LION requires SEALION_BASE_URL in Streamlit secrets for your API endpoint.")
         run = st.button("Analyze and discover", type="primary", use_container_width=True)
         if st.session_state.analysis:
             if st.button("Clear analysis", use_container_width=True):
@@ -963,7 +1013,7 @@ def main():
     with tab_discover:
         st.subheader("Deeper insights")
         st.caption("Optional evidence-grounded synthesis seeks connections *across* discovery leads. A statistical overlap alone is not a synthesized interpretation.")
-        if ai_available(user_key):
+        if ai_available(user_key, provider):
             package = synthesis_package(analysis)
             if package["leads"]:
                 count, char_count, source_names = synthesis_preview(package)
@@ -976,7 +1026,7 @@ def main():
                 if st.button("Synthesize evidence with AI", disabled=not consent):
                     try:
                         with st.spinner("Examining evidence and preparing candidate interpretations..."):
-                            st.session_state.interpretations = synthesize_ai(analysis, user_key, package)
+                            st.session_state.interpretations = synthesize_ai(analysis, user_key, package, provider, model_override)
                             st.session_state.synthesis_attempted = True
                     except Exception as exc:
                         st.error(f"Synthesis could not be completed ({type(exc).__name__}). No unverified partial result was accepted.")
@@ -998,7 +1048,7 @@ def main():
             else:
                 st.info("Not enough substantive evidence was available for synthesis. Explore and Ask remain available.")
         else:
-            st.info("Deeper synthesis is optional. Enter your own OpenAI API key in the sidebar to enable it, or configure a deployer key. The computational analysis requires no key.")
+            st.info("Deeper synthesis is optional. Select an AI provider and enter its API key in the sidebar, or configure an enabled deployer key. The computational analysis requires no key.")
         st.divider()
         st.subheader("Computational discovery leads")
         st.caption("Evidence is selected across the source. These are exploratory connections, not automatically verified semantic conclusions.")
@@ -1051,7 +1101,7 @@ def main():
                 for i, score in matches:
                     with st.expander(f"Evidence {passages[i].pid} 路 {passages[i].source} 路 similarity {score:.2f}"):
                         evidence_view(analysis, [i])
-                if ai_available(user_key):
+                if ai_available(user_key, provider):
                     st.warning("Optional AI interpretation sends the displayed excerpts and question to the configured external AI provider. Do not enable for confidential material unless authorized.")
                     st.caption(f"AI transmission preview: {len(matches)} excerpts, approximately {sum(len(passages[i].text[:1300]) for i, _ in matches):,} source characters.")
                     scope = hashlib.sha256((question + str([passages[i].pid for i, _ in matches])).encode()).hexdigest()[:14]
@@ -1059,11 +1109,11 @@ def main():
                     if st.button("Interpret selected evidence with AI", disabled=not consent):
                         try:
                             with st.spinner("Interpreting the retrieved evidence..."):
-                                st.text(ask_ai(analysis, question, matches, user_key))
+                                st.text(ask_ai(analysis, question, matches, user_key, provider, model_override))
                         except Exception as exc:
                             st.error(f"AI request failed: {type(exc).__name__}: {exc}")
                 else:
-                    st.info("AI interpretation is optional and not configured. Evidence search works without an API key.")
+                    st.info("AI interpretation is optional. Configure a key for the selected provider to enable it; evidence search needs no key.")
 
 
 if __name__ == "__main__":
