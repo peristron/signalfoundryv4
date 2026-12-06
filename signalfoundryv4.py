@@ -20,7 +20,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.7.0"
+APP_VERSION = "4.7.1"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -1633,6 +1633,372 @@ def statement_first_leads(passages, max_leads=4):
     return results,stats
 
 
+
+# Structured observation layer.  These source-local frames are observations of
+# documented evidence, not claims that a policy was followed or violated.
+# In particular, "did not demonstrate" NEVER means "did not do".
+_STRUCTURE_SYSTEM = re.compile(
+    r'\b(?:SaaS|PaaS|IaaS|on-premises)\b|'
+    r'\b(?:[Ss]ystem|[Pp]latform|[Ss]ervice|[Rr]egion|[Ss]ite|[Dd]ivision|[Ff]acility)\s+'
+    r'(?:[A-Z][a-z0-9_-]+|[A-Z0-9]{1,5})\b')
+_STRUCTURE_ENTITY_VERBS = (
+    r'developed|reviewed|documented|provided|collected|performed|implemented|'
+    r'demonstrated|verified|evaluated|found|reported|stated|observed|'
+    r'identified|partially|fully|has|had|did|does|was|is|requires|mandates')
+_STRUCTURE_ENTITY = re.compile(
+    r'(?<![A-Za-z])(?P<entity>(?:[A-Z][a-z][A-Za-z\'-]*|[A-Z]{2,8})'
+    r'(?:\s+(?:[A-Z][a-z][A-Za-z\'-]*|[A-Z]{2,8})){0,2})\s+'
+    r'(?:(?:officials?|team|department|management)\s+)?(?:'+_STRUCTURE_ENTITY_VERBS+r')\b')
+_STRUCTURE_NON_ENTITY = {
+    'The','This','That','These','Those','However','Although','According','Our',
+    'It','They','We','One','Two','Four','Three','In','For','To','Agency',
+    'Agencies','Additionally','Further','Most','Some','Specifically','Both',
+    'Their','Its','A','An','If','When','While','Without','With','As','And',
+    'No','At','From','On','Under','During','After','Before','All',
+}
+_STRUCTURE_ADVERSATIVE = re.compile(r'\b(?:however|whereas|while|but|although|in contrast|instead)\b',re.I)
+_STRUCTURE_NEG_EVIDENCE = re.compile(
+    r'\b(?:did\s+not\s+(?:provide|demonstrate|present|submit|show)\s+(?:\w+\s+){0,2}evidence|'
+    r'did\s+not\s+demonstrate|'
+    r'no\s+(?:documented\s+)?evidence\s+(?:of|that|for)|'
+    r'without\s+(?:supporting\s+)?evidence|'
+    r'had\s+not\s+done\s+so|'
+    r'did\s+not\s+provide\s+additional\s+information)\b',re.I)
+_STRUCTURE_NEG_ACTION = re.compile(r'\b(?:did\s+not\s+(?:review|collect|perform|implement|conduct|complete|use)|had\s+not\s+done\s+so)\b',re.I)
+_STRUCTURE_POSITIVE_ACTION = re.compile(
+    r'\b(?:reviewed|collected|performed|implemented|conducted|completed|'
+    r'provided\s+evidence|demonstrated|verified|documented\s+the\s+use)\b',re.I)
+# Identical action vocabulary on opposite sides of a clause is stronger
+# evidence of a comparison than two unrelated actions next to "however".
+_STRUCTURE_ACTIONS = re.compile(
+    r'\b(review(?:ed|s)?|collect(?:ed|s)?|implement(?:ed|s|ation)?|'
+    r'perform(?:ed|s)?|monitor(?:ed|s|ing)?|inspect(?:ed|s)?|'
+    r'approv(?:ed|es|al)|authoriz(?:ed|es|ation)|verify|verified|'
+    r'conduct(?:ed|s)?|process(?:ed|es)?|scan(?:ned|s)?|'
+    r'test(?:ed|s)?|deliver(?:ed|s)?|deploy(?:ed|s)?)\b',re.I)
+
+
+def _structure_clause_before(sentence, start):
+    """Limit a reported action to the clause nearest a system label."""
+    window=sentence[max(0,start-210):start]
+    boundaries=list(re.finditer(
+        r'[,;]\s*(?:but|however|whereas|although|yet|it|they)\s+|'
+        r'\b(?:while|whereas|although)\s+',window,re.I))
+    if boundaries:
+        window=window[boundaries[-1].end():]
+    return window
+
+
+def _structure_actions_before(sentence, start):
+    """Only the clause immediately preceding a system mention supplies actions."""
+    window=_structure_clause_before(sentence,start)
+    words=set()
+    for m in _STRUCTURE_ACTIONS.finditer(window):
+        w=m.group().lower()
+        if w.startswith('review'):base='review'
+        elif w.startswith('collect'):base='collect'
+        elif w.startswith('implement'):base='implement'
+        elif w.startswith('perform'):base='perform'
+        elif w.startswith('monitor'):base='monitor'
+        elif w.startswith('inspect'):base='inspect'
+        elif w.startswith('approv'):base='approve'
+        elif w.startswith('authoriz'):base='authorize'
+        elif w.startswith('verif'):base='verify'
+        elif w.startswith('conduct'):base='conduct'
+        elif w.startswith('process'):base='process'
+        elif w.startswith('scan'):base='scan'
+        elif w.startswith('test'):base='test'
+        elif w.startswith('deliver'):base='deliver'
+        else:base='deploy'
+        words.add(base)
+    return words
+
+_STRUCTURE_DOCUMENTED = re.compile(
+    r'\b(?:documented|developed\s+(?:and\s+implemented\s+)?(?:a|the|its)\s+plan|'
+    r'\bmandated\b|\brequired\b|\brequires\b|\bmandates\b)\b',re.I)
+_STRUCTURE_GENERIC = {
+    'there','where','which','that','these','those','when','this',
+    'agency','agencies','officials','policy','policies','plan','plans',
+    'document','documented','evidence','provide','provided','reviewed',
+    'review','demonstrate','demonstrated','reported','stated','practice',
+    'practices','their','both','each','system','systems','provider',
+    'from','against','procedures','security',
+}
+
+
+def _structure_entity(text):
+    """Find a visibly named reporting subject; do not resolve pronouns."""
+    for m in _STRUCTURE_ENTITY.finditer(text):
+        value = m.group('entity').strip()
+        if value.split()[0] in _STRUCTURE_NON_ENTITY:
+            continue
+        if len(value)>60:
+            continue
+        return value
+    return ''
+
+
+def _structure_terms(text):
+    """Small lexical anchor set for matching explicit action objects."""
+    words=[]
+    for x in re.findall(r"[A-Za-z][A-Za-z'-]{2,}",text.lower()):
+        if x.endswith('ies') and len(x)>5:
+            x=x[:-3]+'y'
+        elif x.endswith('s') and len(x)>3 and not x.endswith(('ss','us')):
+            x=x[:-1]
+        if x not in STOP and x not in _STRUCTURE_GENERIC and (len(x)>=4 or x in {'log', 'risk'}):
+            words.append(x)
+    return set(words)
+
+
+def _structure_excerpt(text, start, end, max_len=190):
+    """Source verbatim, bounded by nearby sentence or adversative clause."""
+    left=max(text.rfind('. ',0,start), text.rfind('; ',0,start),
+             text.rfind(', however',0,start),text.rfind(', but',0,start))
+    left=left+2 if left>=0 else max(0,start-30)
+    right=text.find('. ',end)
+    if right<0:
+        right=len(text)
+    return clean_text(text[left:right])[:max_len]
+
+
+def _structure_system_events(sentence):
+    """Extract system labels with their *nearest preceding* explicit action.
+
+    Use only same-sentence observations.  In particular, a later missing-proof
+    clause must not inherit an earlier positive review as its own state.
+    """
+    systems=[]
+    for m in _STRUCTURE_SYSTEM.finditer(sentence):
+        label=m.group().strip()
+        # Ignore 'system X' that merely references a numbered page heading.
+        if len(label)>45 or re.search(r'\b(?:system|service)\s+(?:State|The|One|Both)\b',label):
+            continue
+        before=sentence[max(0,m.start()-190):m.start()]
+        observations=[]
+        for regex,kind in ((_STRUCTURE_NEG_EVIDENCE,'evidence not supplied'),
+                           (_STRUCTURE_NEG_ACTION,'reported nonperformance'),
+                           (_STRUCTURE_POSITIVE_ACTION,'positive activity described')):
+            for found in regex.finditer(before):
+                observations.append((m.start()-190+found.end(),kind,found.group()))
+        if not observations:
+            continue
+        # Nearest cue wins; a missing-evidence cue takes priority over a
+        # positive activity in a preceding, independent clause.
+        observations.sort(key=lambda x:(-x[0], x[1] != 'evidence not supplied'))
+        _,kind,cue=observations[0]
+        anaphoric=bool(re.search(r'done so',cue,re.I))
+        if anaphoric:
+            # "Had not done so" is a reported absence of action, not simply
+            # a failure to submit evidence. Keep the backward reference visible.
+            kind='reported nonperformance'
+        systems.append({'label':label,'kind':kind,'cue':cue,
+                        'anaphoric':anaphoric,
+                        'actions':_structure_actions_before(sentence,m.start()),
+                        'content_terms':_structure_terms(_structure_clause_before(sentence,m.start()))
+                                        - {'review','collect','implement','perform','monitor',
+                                           'report','evidence','system','provide'},
+                        'sentence':sentence})
+    return systems
+
+
+def _structure_system_contrasts(passages):
+    """Detect explicit same-sentence comparisons across named systems."""
+    out=[]
+    for i,p in enumerate(passages):
+        for sentence in _sentences(p.text):
+            if (len(sentence)<70 or len(sentence)>850 or _ocr_risk(sentence)
+                    or any(c in sentence for c in '"“”')):
+                continue
+            if not _STRUCTURE_ADVERSATIVE.search(sentence):
+                continue
+            systems=_structure_system_events(sentence)
+            if len(systems)<2:
+                continue
+            entity=_structure_entity(sentence)
+            if not entity:
+                # Do not infer a speaker/agency from a previous paragraph.
+                continue
+            for a_i,a in enumerate(systems):
+                for b in systems[a_i+1:]:
+                    if a['label'].lower()==b['label'].lower():
+                        continue
+                    states={a['kind'],b['kind']}
+                    if 'positive activity described' not in states or not (states & {
+                         'evidence not supplied','reported nonperformance'}):
+                        continue
+                    positive=a if a['kind']=='positive activity described' else b
+                    negative=b if positive is a else a
+                    # An explicit anaphoric "done so" may refer to the earlier
+                    # positive action; otherwise demand matching action verbs.
+                    if not (negative['anaphoric'] or
+                            positive['actions'] & negative['actions']):
+                        continue
+                    # A negative clause about a *different explicit object*
+                    # is not comparable merely because both clauses say review.
+                    neg_object=negative['content_terms'] - {
+                        'review','demonstrate','done','approve','implement',
+                        'performed','provide','collect','did','not'}
+                    if (not negative['anaphoric'] and len(neg_object)>=2 and
+                            not (neg_object & positive['content_terms'])):
+                        continue
+                    out.append({'i':i,'entity':entity,'positive':positive,
+                                'negative':negative,'sentence':sentence,
+                                'labels':frozenset((a['label'].lower(),b['label'].lower()))})
+    return out
+
+
+def _structure_gap_observations(passages):
+    """Pair documented requirements with missing verification of related work.
+
+    At least two substantive object terms must match inside a *single passage*;
+    nearby but unrelated policy/evidence sentences must not be coupled.
+    """
+    results=[]
+    for i,p in enumerate(passages):
+        text=p.text
+        if len(text)>2300 or _ocr_risk(text):
+            continue
+        entity=_structure_entity(text)
+        if not entity:
+            continue
+        doc=list(_STRUCTURE_DOCUMENTED.finditer(text))
+        missing=list(_STRUCTURE_NEG_EVIDENCE.finditer(text))
+        if not doc or not missing:
+            continue
+        candidates=[]
+        for pos in doc:
+            for neg in missing:
+                if neg.start()<=pos.start() or neg.start()-pos.start()>460:
+                    continue
+                dseg=text[pos.start():min(len(text),pos.start()+195,neg.start())]
+                # Keep the full evidence sentence if it fits the bounded budget;
+                # never export a chopped fragment of the next sentence.
+                stop=text.find('. ',neg.start())
+                end=min(len(text),neg.start()+260,stop+1 if stop>=0 else len(text))
+                nseg=text[neg.start():end]
+                if any(q in dseg+nseg for q in '"“”'):
+                    # Quoted assertions require attribution review, not an
+                    # automatically promoted evidence-status difference.
+                    continue
+                dseg=re.sub(r'[;,]\s*(?:however\s*,?\s*)?(?:it|they)?\s*$',
+                            '',dseg,flags=re.I).strip()
+                # Some 'documented' verbs end a sentence.  Do not treat an
+                # unrelated paragraph as the implementation of that policy.
+                shared=_structure_terms(dseg) & _structure_terms(nseg)
+                if len(shared)<2:
+                    continue
+                score=len(shared)-.002*(neg.start()-pos.start())
+                candidates.append((score,pos,neg,shared,dseg,nseg))
+        if not candidates:
+            continue
+        score,pos,neg,shared,dseg,nseg=max(candidates,key=lambda c:c[0])
+        results.append({'i':i,'entity':entity,'documented':clean_text(dseg)[:180],
+                        'missing':clean_text(nseg)[:180],
+                        'shared':sorted(shared),'gap_kind':'evidence not supplied',
+                        'score':score})
+    return results
+
+
+def structured_evidence_leads(passages,max_leads=2):
+    """Source-traceable cross-entity and within-entity evidence comparisons.
+
+    A reported lack of verification is never upgraded to actual failure.
+    Requires separate passages or explicitly opposed systems in one sentence.
+    """
+    system_frames=_structure_system_contrasts(passages)
+    gap_frames=_structure_gap_observations(passages)
+    results=[]
+    # Group matching system pairs across at least two distinct named subjects.
+    groups=defaultdict(list)
+    for obs in system_frames:
+        groups[obs['labels']].append(obs)
+    for labels,items in sorted(groups.items(),key=lambda kv:-len(kv[1])):
+        if len(results)>=max_leads:
+            break
+        used_entities=set()
+        selected=[]
+        for item in items:
+            if item['entity'].lower() in used_entities:
+                continue
+            if any(item['i']==c['i'] for c in selected):
+                continue
+            # Shared SaaS/PaaS labels alone do not make different activities
+            # comparable.  Require two shared object-context words as well.
+            if selected and all(len(item['positive']['content_terms'] &
+                                    old['positive']['content_terms']) < 2
+                                for old in selected):
+                continue
+            selected.append(item);used_entities.add(item['entity'].lower())
+            if len(selected)>=3:break
+        if len(selected)<2:
+            continue
+        # Use source-stated system labels, not interpreted service equivalence.
+        actors=', '.join(x['entity'] for x in selected)
+        original_labels={v['label'].lower():v['label'] for v in
+                         (selected[0]['positive'],selected[0]['negative'])}
+        labels_text=' / '.join(original_labels.get(x,x) for x in sorted(labels))
+        results.append({
+            'kind':'Cross-system evidence comparison',
+            'title':f'Contrasting reported activity across {labels_text} systems',
+            'summary':(f'Separate passages about {actors} place an explicitly described '
+                       f'activity for one named system beside either missing demonstration '
+                       f'or a reported nonperformance for another. Each pair uses '
+                       'an explicit contrast in the source. The cases differ in what was '
+                       'reported and must not be collapsed into a single failure rate.'),
+            'evidence':[x['i'] for x in selected],
+            'source_count':len({passages[x['i']].source for x in selected}),
+            'strength':4.5+.15*len(selected),
+            'diagnostic':('Source-local system labels: '+labels_text+'; '
+                          f'{len(selected)} distinct named entities; explicit adversative clauses.'),
+            'caution':('Lack of demonstrated evidence is not proof that the activity did not '
+                       'occur. Anaphoric wording such as "had not done so" refers backward '
+                       'and should be reviewed in its full sentence. No claim is made '
+                       'about why the systems differ.'),
+            'structure_details':[
+                {'pid':passages[x['i']].pid,'entity':x['entity'],
+                 'positive':x['positive']['label']+': '+x['positive']['cue'],
+                 'negative':x['negative']['label']+': '+x['negative']['cue'],
+                 'missing_kind':x['negative']['kind'],
+                 'anaphoric':x['negative']['anaphoric'],
+                 'sentence':x['sentence']} for x in selected],
+        })
+    # Find distinct cases where documented policies/plans coexist with absent
+    # proof of the corresponding activity. Same passage and content anchors.
+    selected=[];used_entities=set()
+    for item in sorted(gap_frames,key=lambda z:-z['score']):
+        if item['entity'].lower() in used_entities:
+            continue
+        used_entities.add(item['entity'].lower());selected.append(item)
+        if len(selected)>=3:break
+    if len(selected)>=2 and len(results)<max_leads:
+        results.append({
+            'kind':'Policy and evidence gap',
+            'title':'Documented controls versus missing verification evidence',
+            'summary':('Across separate named entities, the source pairs a documented '
+                       'requirement or plan with a statement that implementation '
+                       'evidence was not provided or demonstrated for a related activity. '
+                       'These are gaps in the evidence supplied to the reviewer, '
+                       'not verified failures to carry out the activity.'),
+            'evidence':[x['i'] for x in selected],
+            'source_count':len({passages[x['i']].source for x in selected}),
+            'strength':4.1+.12*len(selected),
+            'diagnostic':(f'{len(selected)} distinct named entities; each document/evidence '
+                          'pair has at least two shared non-generic object terms.'),
+            'caution':('The existence of a policy does not prove execution; equally, '
+                       'missing documentation does not prove nonperformance. '
+                       'Do not assume the different activities or entities share a cause.'),
+            'structure_details':[
+                {'pid':passages[x['i']].pid,'entity':x['entity'],
+                 'documented':x['documented'],'missing':x['missing'],
+                 'shared':', '.join(x['shared']), 'missing_kind':x['gap_kind']}
+                for x in selected],
+        })
+    return results,{'system_contrasts':len(system_frames),
+                    'documented_evidence_pairs':len(gap_frames),
+                    'named_system_groups':len(groups),
+                    'promoted':len(results)}
+
 def _evidence_bridge(passages, selected, left, right):
     """An observable recurring word in distinct selected passages, if any.
 
@@ -1744,12 +2110,13 @@ def build_analysis(passages, profile):
     statements, statement_stats = statement_first_leads(passages, max_leads=3)
     arguments, argument_stats = explicit_argument_leads(passages, max_leads=2)
     issues, issue_stats = claim_issue_leads(passages, max_leads=2)
+    structured, structured_stats = structured_evidence_leads(passages, max_leads=2)
     # Explicit proposition relationships before descriptive NMF co-occurrences.
     # Preserve the existing well-grounded contrast leads, while ensuring variety.
     findings = []
-    for category in (arguments[:1], issues[:1], statements):
+    for category in (structured, arguments[:1], issues[:1], statements):
         for lead in category:
-            if len(findings) >= 4:
+            if len(findings) >= 5:
                 break
             if any(len(set(lead['evidence']) & set(old['evidence'])) >= 2
                    for old in findings):
@@ -1761,7 +2128,7 @@ def build_analysis(passages, profile):
     predicate_stats = predicate_divergence_leads(passages, max_leads=1)[1]
     used_topics = Counter()
     for pair in candidates:
-        if len(findings) >= 5 or sum(f["kind"] == "Evidence connection" for f in findings) >= (1 if arguments or issues else 2):
+        if len(findings) >= 6 or sum(f["kind"] == "Evidence connection" for f in findings) >= (1 if arguments or issues else 2):
             break
         a, b = pair["a"], pair["b"]
         # Prevent one ubiquitous topic from monopolizing every lead.
@@ -1810,6 +2177,11 @@ def build_analysis(passages, profile):
     finite_density = density[np.isfinite(density)]
     cutoff = float(np.percentile(finite_density, 15)) if len(finite_density) >= 10 else -1
     for idx in np.argsort(density):
+        # Do not displace evidence-backed relational findings with a passage
+        # labeled unusual only because it uses different words.
+        if sum(f['kind'] not in ('Evidence connection','Unusual language')
+               for f in findings) >= 2:
+            break
         i = int(idx)
         if sum(f["kind"] == "Unusual language" for f in findings) >= 1:
             break
@@ -1846,7 +2218,8 @@ def build_analysis(passages, profile):
                             "evaluated_pairs": len(pairs),
                             "eligible_pairs": len(candidates),
                             "pair_rows": pair_rows, "predicate": predicate_stats, "statements": statement_stats,
-                            "argument": argument_stats, "issue": issue_stats}}
+                            "argument": argument_stats, "issue": issue_stats,
+                            "structured": structured_stats}}
 
 
 def evidence_view(analysis, ids, show_heading=True):
@@ -2166,7 +2539,7 @@ def synthesis_package(analysis):
     not automatically counterevidence or substantive discoveries.
     """
     leads = [f for f in analysis["findings"]
-             if f["kind"] in ("Argument structure", "Reported issue and proposal", "Statement comparison", "Claim context", "Claim scope", "Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
+             if f["kind"] in ("Cross-system evidence comparison", "Policy and evidence gap", "Argument structure", "Reported issue and proposal", "Statement comparison", "Claim context", "Claim scope", "Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
     mode = "connections" if leads else "themes"
     if not leads:
         for t, topic in enumerate(analysis["topics"]):
@@ -2591,11 +2964,26 @@ def export_report(analysis):
             "Statistical overlap measures are descriptive; normalized NMF topics are not independent, and lift must not be interpreted as relationship significance.",
             "Statement comparisons, predicate comparisons, and discourse cues are pattern observations, not proven contradictions, causality, or authorial opinions.",
             "Excerpts have conservative OCR/whitespace normalization; source locations may span adjacent input records when sentences were joined.",
-            "Attribution-aware claim diagnostics: " + str(analysis["diagnostics"].get("statements", {})), ""]
+            "Attribution-aware claim diagnostics: " + str(analysis["diagnostics"].get("statements", {})),
+            "Structured evidence diagnostics: " + str(analysis["diagnostics"].get("structured", {})), ""]
     for idx, finding in enumerate(analysis["findings"], 1):
         rows += [f"## {idx}. {finding['title']} ({finding['kind']})", "", finding["summary"],
                  "", finding.get("diagnostic", ""),
                  "", f"Caution: {finding['caution']}", ""]
+        if finding.get("structure_details"):
+            for detail in finding["structure_details"]:
+                if 'positive' in detail:
+                    rows += [f"Structured comparison [{detail['pid']}] entity={detail['entity']}",
+                             'Reported positive: ' + detail['positive'],
+                             'Contrasting report: ' + detail['negative'],
+                             'Status of latter: ' + detail['missing_kind'],
+                             'Anaphoric wording: ' + str(detail.get('anaphoric',False)),
+                             'Source sentence: ' + detail['sentence'], '']
+                else:
+                    rows += [f"Evidence-status comparison [{detail['pid']}] entity={detail['entity']}",
+                             'Documented/required wording: ' + detail['documented'],
+                             'Missing-evidence wording: ' + detail['missing'],
+                             'Shared object anchors: ' + detail['shared'], '']
         if finding.get("statement_details"):
             for detail in finding["statement_details"]:
                 rows += [f"Claim in evidence [{detail['pid']}]: subject={detail['subject']}; relation={detail['relation']}; object={detail['object']}; actor={detail.get('actor', 'unattributed')}; modality={detail['modality']}; negated={detail['negated']}; contextual qualifier={detail.get('context', {}).get('contextual_qualifier', detail.get('qualification', False))}",
@@ -2753,6 +3141,7 @@ def main():
         st.write(f"Claim diagnostics: {statement_stats.get('claims_extracted', 0)} extracted claims; {statement_stats.get('attributed_claims', 0)} attributed observations; {statement_stats.get('subjects_with_multiple_assertions', 0)} recurring subjects; {statement_stats.get('pairs_compared', 0)} pairs checked; {statement_stats.get('contrasts_detected', 0)} contrasts; {statement_stats.get('related_pairs', 0)} context pairs; {statement_stats.get('promoted', 0)} promoted leads. Ambiguous speaker flags: {statement_stats.get('speaker_ambiguous', 0)}.")
         st.write("Explicit argument frames: " + str(analysis["diagnostics"].get("argument", {})))
         st.write("Issue/response comparisons: " + str(analysis["diagnostics"].get("issue", {})))
+        st.write("Structured evidence comparisons: " + str(analysis["diagnostics"].get("structured", {})))
         predicate_stats = analysis["diagnostics"].get("predicate", {})
         st.write(f"Predicate observations scanned: {predicate_stats.get('observations', 0)}; candidate comparisons: {predicate_stats.get('candidate_pairs', 0)}; promoted leads: {predicate_stats.get('promoted', 0)}")
         st.caption("*Expected overlap and lift assume independent topic activations. Normalized NMF topics are not independent. These columns explain the prior v4.3 screening behavior; they are **not** significance tests or proof of a relationship.")
@@ -2826,6 +3215,17 @@ def main():
                 if finding.get("diagnostic"):
                     st.caption(finding["diagnostic"])
                 st.caption(f"Evidence from {finding['source_count']} source(s). {finding['caution']}")
+                for detail in finding.get("structure_details", []):
+                    st.caption(f"Source [{detail['pid']}], entity: {detail['entity']}")
+                    if 'positive' in detail:
+                        st.text('Reported activity: ' + detail['positive'])
+                        st.text('Contrasting evidence: ' + detail['negative'])
+                        if detail.get('anaphoric'):
+                            st.caption('Anaphoric contrast requires review of the full sentence.')
+                    else:
+                        st.text('Documented requirement: ' + detail['documented'])
+                        st.text('Missing verification evidence: ' + detail['missing'])
+                        st.caption('Shared textual anchors: ' + detail['shared'])
                 for detail in finding.get("statement_details", []):
                     st.caption(f"Claim [{detail['pid']}]: {detail['subject']} / {detail['relation']} / {detail['object']} (actor: {detail.get('actor', 'unattributed')}; {detail['modality']}; {'negated' if detail['negated'] else 'affirmative'})")
                     st.text(detail['sentence'])
