@@ -20,7 +20,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.6.2"
+APP_VERSION = "4.7.0"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -859,6 +859,295 @@ def predicate_divergence_leads(passages, max_leads=2):
                      "promoted": len(results)}
 
 
+# Claim-centered relational discovery. Unlike NMF topic pairs, these methods
+# start from *explicit propositions* and keep their argument roles visible.
+# They intentionally do not infer semantic entailment, authorial truth or cause.
+_IF_THEN_PATTERN = re.compile(
+    r"\bif\s+(?P<premise>.{9,170}?)\s*,?\s*then\s+"
+    r"(?:it\s+follows\s+that\s+)?(?P<consequence>.{16,280})", re.I)
+_CONDITIONAL_BAD_HEAD = {'this', 'that', 'these', 'those', 'someone', 'something',
+                         'there', 'it', 'you', 'we', 'they'}
+_PROBLEM_MARKERS = re.compile(
+    r"\b(?:not\s+useful|not\s+reliable|not\s+effective|not\s+accurate|"
+    r"does\s+not\s+(?:work|meet|accurately)|unable|ineffective|inaccurate|"
+    r"insufficient|unavailable|shortfalls?|deficiencies|gaps?|fail(?:ed|ure|s)?|"
+    r"problems?|concerns?|poorly|missing|delays?)\b", re.I)
+_PROPOSAL_MARKERS = re.compile(
+    r"\b(?:should|need(?:s)?\s+to|must|ought\s+to|recommend(?:ed|s)?|"
+    r"suggest(?:ed|s)?|propos(?:ed|es)|could\s+improve|calls?\s+for)\b", re.I)
+_REPORT_VERBS = {'report','find','identify','state','suggest','recommend','note',
+                 'highlight','observe','argue','conclude','indicate','emphasize'}
+
+
+def _content_words(value):
+    return {v for v in re.findall(r"[a-z][a-z'-]{2,}", value.lower())
+            if v not in STOP and len(v) >= 4 and v not in
+            {'says', 'said', 'report', 'reports', 'reported', 'statement',
+             'consider', 'following', 'therefore', 'shall'}}
+
+
+def _claim_bigram_anchors(value):
+    """Literal adjacent content-word phrases; avoid inventing topic concepts."""
+    words = re.findall(r"[a-z][a-z'-]{2,}", value.lower())
+    return {a + ' ' + b for a,b in zip(words, words[1:])
+            if a in _content_words(a) and b in _content_words(b)}
+
+
+def _explicit_condition_frames(passages):
+    frames = []
+    checked = 0
+    for i, p in enumerate(passages):
+        for sentence in _sentences(p.text):
+            checked += 1
+            if len(sentence) > 750 or len(sentence) < 45:
+                continue
+            for match in _IF_THEN_PATTERN.finditer(sentence):
+                premise = clean_text(match.group('premise')).strip(' ,;:')
+                consequence = clean_text(match.group('consequence')).strip(' ,;:.')
+                consequence = re.split(r'\s*;\s*', consequence, maxsplit=1)[0][:280].strip()
+                # Preserve the text but do not promote generic pronoun premises.
+                pw = _content_words(premise)
+                cw = _content_words(consequence)
+                begin = re.findall(r"[a-z]+", premise.lower())
+                if (not begin or begin[0] in _CONDITIONAL_BAD_HEAD or
+                    len(pw) < 2 or len(cw) < 3 or len(premise) > 170):
+                    continue
+                frames.append({'i':i, 'sentence':sentence, 'premise':premise,
+                               'consequence':consequence, 'premise_words':pw,
+                               'consequence_words':cw,
+                               'speaker_ambiguous':bool(re.search(
+                                   r'\b(?:said|replied|claimed|argued|according to)\b',
+                                   sentence, re.I)) or bool(re.search(r'[\"“”]',sentence)),
+                               'negated_premise':bool(re.search(
+                                   r"\b(?:not|never|without|no)\b", premise, re.I))})
+    return frames, checked
+
+
+def _char_phrase_similarity(a, b):
+    """Local orthographic similarity, not semantic similarity."""
+    def chargrams(text):
+        text = re.sub(r'[^a-z0-9]+', ' ', text.lower()).strip()
+        return {text[i:i+4] for i in range(max(0,len(text)-3))
+                if ' ' not in text[i:i+4][1:3]}
+    x, y = chargrams(a), chargrams(b)
+    return len(x & y) / max(1, min(len(x), len(y)))
+
+
+def explicit_argument_leads(passages, max_leads=2):
+    """Surface recurring *explicit* if-then reasoning without topic labels.
+
+    A repeated premise/consequence is a source assertion, not evidence that
+    the source's antecedent is true or that its implication is sound.
+    """
+    frames, scanned = _explicit_condition_frames(passages)
+    candidates = []
+    checks = 0
+    # Block candidate comparisons on shared premise words. This avoids an
+    # all-pairs quadratic scan when long reports contain many conditionals.
+    by_premise_word = defaultdict(list)
+    for pos, frame in enumerate(frames):
+        for word in frame['premise_words']:
+            if len(word) >= 4:
+                by_premise_word[word].append(pos)
+    possible_pairs=set()
+    capped = False
+    for word, positions in sorted(by_premise_word.items()):
+        if len(positions) < 2:
+            continue
+        if len(positions) > 100:
+            # Evenly cover source order rather than keeping only early claims.
+            spots = np.linspace(0, len(positions)-1, 100, dtype=int)
+            positions = [positions[k] for k in spots]
+            capped = True
+        for z, left in enumerate(positions):
+            for right in positions[z+1:]:
+                possible_pairs.add((left,right))
+                if len(possible_pairs) >= 50000:
+                    capped = True
+                    break
+            if len(possible_pairs) >= 50000:
+                break
+        if len(possible_pairs) >= 50000:
+            break
+    for left,right in sorted(possible_pairs):
+            a,b=frames[left],frames[right]
+            if a['i'] == b['i']:
+                continue
+            pa, pb = passages[a['i']], passages[b['i']]
+            if pa.source == pb.source and abs(pa.ordinal - pb.ordinal) < 4:
+                continue
+            checks += 1
+            if (a['speaker_ambiguous'] or b['speaker_ambiguous'] or
+                    a['negated_premise'] != b['negated_premise']):
+                continue
+            common_premise = a['premise_words'] & b['premise_words']
+            common_result = a['consequence_words'] & b['consequence_words']
+            # Agreement about a premise must not erase a disagreement over
+            # consequent negation or an explicitly opposite action.
+            consequence_negation = lambda x: bool(re.search(
+                r"\b(?:not|never|cannot|can't|doesn't|don't|no longer)\b", x, re.I))
+            if consequence_negation(a['consequence']) != consequence_negation(b['consequence']):
+                continue
+            if any(re.search(r'\b' + re.escape(v) + r'\b', a['consequence'], re.I) and
+                   re.search(r'\b' + re.escape(w) + r'\b', b['consequence'], re.I)
+                   for v,w in [('increases','reduces'),('reduces','increases'),
+                               ('enables','prevents'),('prevents','enables'),
+                               ('improves','worsens'),('worsens','improves')]):
+                continue
+            premise_similarity = _char_phrase_similarity(a['premise'], b['premise'])
+            if (len(common_premise) < 1 or premise_similarity < .43 or
+                    len(common_result) < 2):
+                continue
+            result_ratio = len(common_result) / max(1, min(len(a['consequence_words']),
+                                                           len(b['consequence_words'])))
+            if result_ratio < .24:
+                continue
+            score = (2.1 + .65 * premise_similarity +
+                     .65 * min(result_ratio, 1) + .07 * min(len(common_result), 6))
+            candidates.append((score, a, b, common_premise, common_result))
+    candidates.sort(key=lambda c: (-c[0], c[1]['i'], c[2]['i']))
+    results=[]
+    used=set()
+    used_argument_signatures=[]
+    for score,a,b,pcommon,rcommon in candidates:
+        if len(results) >= max_leads:
+            break
+        if a['i'] in used or b['i'] in used:
+            continue
+        # Different excerpts restating the same conditional do not warrant
+        # multiple ranked discoveries. Distinct outcomes remain eligible.
+        if any(len(pcommon & prev_p)/max(1,min(len(pcommon),len(prev_p))) >= .67
+               and len(rcommon & prev_r)/max(1,min(len(rcommon),len(prev_r))) >= .67
+               for prev_p,prev_r in used_argument_signatures):
+            continue
+        used_argument_signatures.append((pcommon,rcommon))
+        used.update((a['i'],b['i']))
+        # Prefer the less OCR-damaged assertion for the summary. Keep both
+        # original evidence sentences unchanged and warn about corruption.
+        reference = min((a,b),key=lambda z:(len(_ocr_risk(z['sentence'])),z['i']))
+        premise = reference['premise'][:105]
+        consequence = reference['consequence']
+        results.append({
+            'kind': 'Argument structure',
+            'title': ('Repeated if-then claim: ' + premise[:65].rsplit(' ',1)[0]
+                      + ' -> ' + consequence[:63].rsplit(' ',1)[0]),
+            'summary': (f'Two separated passages assert a similar condition: "{premise[:135]}". '
+                        f'One expresses the claimed result as "{consequence[:140]}"; '
+                        'the second uses related wording. This is a recurring source '
+                        'argument, not verification of the premise or implication.'),
+            'evidence': [a['i'],b['i']],
+            'source_count': len({passages[a['i']].source,passages[b['i']].source}),
+            'strength':score,
+            'diagnostic': ('Recurring premise wording: ' + ', '.join(sorted(pcommon)[:5]) +
+                           '; shared consequence wording: ' + ', '.join(sorted(rcommon)[:7]) +
+                           '. Comparison uses original clauses and local character/word overlap.'),
+            'caution':('These are explicit claims in the source, not verified implications. '
+                       'OCR, quotation, context and omitted premises may change their meaning.'),
+            'argument_details': [
+                {'pid': passages[f['i']].pid, 'premise': f['premise'],
+                 'consequence': f['consequence'], 'sentence':f['sentence'],
+                 'ocr_warning':_ocr_risk(f['sentence'])}
+                for f in (a,b)],
+        })
+    return results, {'sentences_scanned':scanned,'conditional_frames':len(frames),
+                     'speaker_ambiguous_frames':sum(f['speaker_ambiguous'] for f in frames),
+                     'pairs_tested':checks, 'candidate_search_capped':capped,
+                     'qualifying_pairs':len(candidates),
+                     'promoted':len(results)}
+
+
+def claim_issue_leads(passages, max_leads=2):
+    """Link a reported concern to a proposed response on a repeated *named issue*.
+
+    Literal anchored, differently functioning statements are needed. Agreement
+    by multiple quoted actors is not inferred; the remedy is not verified.
+    """
+    observations=[]
+    for i,p in enumerate(passages):
+        for sentence in _sentences(p.text):
+            for c in _extract_claims(sentence):
+                if c.get('uncertain'):
+                    continue
+                object_text = c['object']
+                # A recommendation mentioning 'risk' is not itself an issue.
+                # A reported negative assessment and a recommendation should
+                # have distinct explicit statement functions.
+                role = ('proposal' if c['relation'] in {'suggest','recommend'}
+                        or _PROPOSAL_MARKERS.search(object_text) else
+                        'concern' if _PROBLEM_MARKERS.search(object_text)
+                        or c['negative'] else '')
+                if not role:
+                    continue
+                anchors = _claim_bigram_anchors(object_text)
+                if not anchors:
+                    continue
+                c['context'] = _context_for_claim(p, sentence, c)
+                observations.append((i,c,role,anchors))
+    index=defaultdict(list)
+    for idx, (_, _, _, anchors) in enumerate(observations):
+        for a in anchors:
+            index[a].append(idx)
+    candidates=[]
+    checked=set()
+    for anchor, oids in index.items():
+        if len(oids) < 2 or len(oids) > max(36,len(observations)//2):
+            continue
+        for aidx in oids:
+            i,a,role_a,terms_a=observations[aidx]
+            if role_a != 'concern':
+                continue
+            for bidx in oids:
+                j,b,role_b,terms_b=observations[bidx]
+                if role_b != 'proposal' or i == j:
+                    continue
+                key=(aidx,bidx)
+                if key in checked:
+                    continue
+                checked.add(key)
+                p,q=passages[i],passages[j]
+                if p.source==q.source and abs(p.ordinal-q.ordinal)<2:
+                    continue
+                shared=terms_a & terms_b
+                if not shared:
+                    continue
+                # Long exact phrases and matching object vocabulary reduce
+                # accidental matches on generic institutional terminology.
+                wordshared = _content_words(a['object']) & _content_words(b['object'])
+                if len(wordshared)<2:
+                    continue
+                # Prefer the earliest shared object phrase, which more often
+                # names the issue rather than a later remedy attribute.
+                phrase=min(shared,key=lambda x:(min(a['object'].lower().find(x),
+                                                  b['object'].lower().find(x)), -len(x),x))
+                score=2.2+min(len(shared),5)*.15+min(len(wordshared),6)*.09
+                candidates.append((score,phrase,i,j,a,b))
+    candidates.sort(key=lambda c:(-c[0],c[1],c[2],c[3]))
+    leads=[]
+    used=set()
+    for score,phrase,i,j,a,b in candidates:
+        if len(leads)>=max_leads:
+            break
+        if phrase in used or any(i in f['evidence'] and j in f['evidence'] for f in leads):
+            continue
+        used.add(phrase)
+        leads.append({
+            'kind':'Reported issue and proposal',
+            'title': 'Reported concern and proposed response: ' + phrase,
+            'summary': (f'One passage reports this concern: "{a["object"][:145]}". '
+                        f'A separate passage proposes: "{b["object"][:145]}". '
+                        'Both mention the same literal issue phrase. This is a '
+                        'comparison of reported positions, not proof that the '
+                        'proposed response resolves the concern.'),
+            'evidence':[i,j], 'source_count':len({passages[i].source,passages[j].source}),
+            'strength':score,
+            'diagnostic':'Shared literal issue phrase: "'+phrase+'". Reporting/proposal functions were detected from explicit wording.',
+            'caution':'The claim roles are rule-based and the relationship may be superficial. Actors can be the same; no independent corroboration or remedy effectiveness is implied.',
+            'statement_details':[_claim_detail(passages[i],a),_claim_detail(passages[j],b)],
+        })
+    return leads, {'candidate_claims':len(observations),'candidate_pairs':len(checked),
+                   'qualifying_pairs':len(candidates),'promoted':len(leads)}
+
+
 # Statement-first discovery. NMF still supplies exploratory context, but no
 # longer defines the primary unit of discovery. This bounded English pattern
 # extractor does not claim full grammatical parsing or semantic entailment.
@@ -1076,54 +1365,99 @@ _CONDITION_CUES = re.compile(r'\b(?:during|after|before|when|unless|if|only|unti
 _MONTHS = re.compile(r'\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\b', re.I)
 
 
+_CONTEXT_PRIORITY = re.compile(
+    r"\b(?:applies?\s+only|only\s+(?:when|during|after|to)|limited\s+to|"
+    r"high[- ]risk|low[- ]risk|not\s+included|excluded|"
+    r"exception(?:s)?|exempt(?:ion)?|replaced|superseded|"
+    r"unlike|differs?\s+from|after\s+completion|"
+    r"provided\s+that|condition(?:al)?|when|unless|during|"
+    r"due\s+to|until|temporary|verification)\b", re.I)
+
+
 def _context_for_claim(passage, sentence, obs):
-    """Retain nearby contextual evidence, without transferring its truth to the claim."""
+    """Attach nearby *source wording*, never silently merge its assertions.
+
+    For source paragraphs with multiple sentences, prioritize explicit scope,
+    exception and temporal-revision language, not merely adjacent sentences.
+    No assumption is made that a neighboring sentence changes the first claim.
+    """
     sentences = _sentences(passage.text)
     target = next((k for k, part in enumerate(sentences) if part == sentence), None)
     if target is None:
-        target = next((k for k, part in enumerate(sentences) if sentence in part or part in sentence), None)
+        target = next((k for k, part in enumerate(sentences)
+                       if sentence in part or part in sentence), None)
     neighbors = []
     if target is not None:
-        for k in (target - 1, target + 1):
-            if 0 <= k < len(sentences) and _CONTEXT_CUES.search(sentences[k]) or (0 <= k < len(sentences) and _MONTHS.search(sentences[k])):
-                neighbors.append(sentences[k][:330])
-    # The direct sentence may contain a scoped prepositional phrase even when
-    # the older, modal-based extractor called it unqualified.
+        for k, part in enumerate(sentences):
+            if k == target or abs(k - target) > 4 or len(part) > 550:
+                continue
+            context_flag = _CONTEXT_CUES.search(part)
+            strong = _CONTEXT_PRIORITY.search(part)
+            if not context_flag and not strong:
+                continue
+            # Strong, explicit qualifications win over less useful dated headers.
+            proximity = 0.16 / (1 + abs(k-target))
+            heading = (len(part) <= 110 and bool(_MONTHS.search(part)))
+            score = (2.5 if strong else 0) + (1.1 if context_flag else 0) + proximity
+            if heading:
+                score += .8
+            if re.search(r'\b(?:this|that)\s+(?:statement|rule|claim|policy|finding)\b', part, re.I):
+                score += 1.0
+            neighbors.append((score, k, part[:420]))
+    chosen = sorted(neighbors, key=lambda z: (-z[0], abs(z[1] - (target or 0))))[:4]
+    chosen.sort(key=lambda z: z[1])
+    attached = [x[2] for x in chosen]
     direct = bool(_CONDITION_CUES.search(sentence))
     dates = []
-    for part in [sentence] + neighbors:
+    for part in [sentence] + attached:
         for match in re.finditer(r'\b(?:19|20)\d{2}\b|\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\b', part, re.I):
-            # A statute's name, e.g. 'Chief Financial Officers Act of 1990',
-            # is not a date governing the current assertion.
-            prefix = part[max(0, match.start()-12):match.start()]
+            prefix = part[max(0, match.start()-16):match.start()]
             if re.search(r'\bAct\s+of\s+$', prefix, re.I):
                 continue
             dates.append(match.group(0))
-    return {'direct_condition': direct, 'nearby_context': neighbors[:2],
-            'time_markers': list(dict.fromkeys(dates))[:5],
-            'contextual_qualifier': bool(direct or any(_CONTEXT_CUES.search(n) for n in neighbors) or obs.get('qualification'))}
+    return {
+        'direct_condition': direct,
+        'nearby_context': attached,
+        'time_markers': list(dict.fromkeys(dates))[:6],
+        'contextual_qualifier': bool(direct or attached or obs.get('qualification')),
+        'context_is_separate': True,
+    }
 
 
 def _reported_quantities(obj):
-    """Do not confuse legislation years with quantities of agencies.
+    """Extract literal counts, screening calendar and named-statute years.
 
-    This remains a lexical number screen, not a general unit parser.
+    Ambiguous 4-digit values near 1900-2099 are retained only where directly
+    followed by a plausible counted noun. This is intentionally narrower than
+    a universal numeric-unit parser and the source sentence remains visible.
     """
     result = set()
-    for m in re.finditer(r'\b\d{1,6}(?:,\d{3})*\b', obj):
+    for m in re.finditer(r'\b\d{1,3}(?:,\d{3})+\b|\b\d{1,6}\b', obj):
         value = m.group()
-        if re.fullmatch(r'(?:19|20)\d{2}', value):
-            continue  # reject ambiguous calendar/Act year as a count
+        bare = value.replace(',', '')
+        if 1900 <= int(bare) <= 2099:
+            before = obj[max(0,m.start()-40):m.start()]
+            after = obj[m.end():m.end()+32]
+            if re.search(r'\b(?:act\s+of|year|fy|fiscal\s+year|in|since|from|during|by|through|dated|as\s+of)\s*$',before,re.I):
+                continue
+            # '2024 students' could be a count; 'in 2024' is a year.
+            if not re.match(r'\s+[A-Za-z][A-Za-z-]{2,}s\b',after):
+                continue
         result.add(value)
     return result
 
 
 def _claim_conditions_differ(a, b):
     ca, cb = a.get('context', {}), b.get('context', {})
-    return bool((ca.get('direct_condition') != cb.get('direct_condition')) or
-                (ca.get('time_markers') != cb.get('time_markers')) or
-                (ca.get('nearby_context') != cb.get('nearby_context') and
-                 (ca.get('contextual_qualifier') or cb.get('contextual_qualifier'))))
+    if ca.get('direct_condition') != cb.get('direct_condition'):
+        return True
+    times_a = {v.lower() for v in ca.get('time_markers', [])}
+    times_b = {v.lower() for v in cb.get('time_markers', [])}
+    if times_a and times_b and times_a != times_b:
+        return True
+    # Different wording in unrelated surrounding sentences is NOT itself proof
+    # that two claim scopes differ. The excerpts are provided for human review.
+    return False
 
 
 def _claim_detail(p, claim):
@@ -1246,23 +1580,31 @@ def statement_first_leads(passages, max_leads=4):
     ordered += [v for v in comparisons + repeated if v not in ordered]
     results=[]
     for score, kind, subject, marker, i, j, a, b in ordered:
+        if kind == 'context':
+            continue  # Unchanged/near-duplicate report wording is not a discovery.
         if len(results) >= max_leads:
             break
         if subject in seen:
             continue
         seen.add(subject)
         if kind == 'scope':
-            title = f'Compare numerical scopes in reports by "{subject}"'
-            summary = (f'Separate observations attributed to "{subject}" mention different '
-                       f'counts ({marker}) alongside shared institutional vocabulary. '
-                       'Review the cited population definitions; the counts need not '
-                       'refer to the same population or measure.')
+            title = f'Different reported numerical scopes: {subject} ({marker})'
+            summary = (f'Separate source statements attribute counts ({marker}) to '
+                       f'different reported activities ({a["relation"]} versus '
+                       f'{b["relation"]}) involving {subject}. The source passages '
+                       'must be checked for population definitions: these counts '
+                       'may describe different groups, not inconsistent results.')
             report_kind = 'Claim scope'
         elif kind == 'contrast':
-            title = f'Compare assertions about "{subject}"'
-            summary = (f'Two separated passages contain assertions about "{subject}" '
-                f'with {marker}. This is a difference in wording; dates, conditions, '
-                'and reported speakers may explain it.')
+            title = (f'Differing reported effects: {subject}' if
+                     'opposing action verbs' in marker else
+                     f'Differing documented assertions: {subject}')
+            conditions = (' The passages also contain different time/condition '
+                          'markers, shown with the evidence.' if _claim_conditions_differ(a,b)
+                          else ' Scope or speaker differences may also matter.')
+            summary = (f'Separate passages describe "{subject}" with {marker}. '
+                       'Compare the actual asserted relations and objects; this '
+                       'is not proof of inconsistent facts.' + conditions)
             report_kind = 'Statement comparison'
         else:
             title = f'Recurring claims about "{subject}"'
@@ -1397,21 +1739,29 @@ def build_analysis(passages, profile):
     candidates.sort(key=lambda x: x["score"], reverse=True)
     # Discourse observations are promoted only with multiple separated examples.
     # Preserve the existing topic and framing leads as independent baselines.
-    discourse = discourse_leads(passages, topics, pairs, max_leads=2)
+    # Older NMF/cue-only discourse scanner is retained for compatibility,
+    # but not used to make proposition-level discovery conclusions.
     statements, statement_stats = statement_first_leads(passages, max_leads=3)
-    # Structural observations lead; lexical topic overlaps never define the whole report.
-    findings = statements[:]
-    legacy = (predicate_divergence_leads(passages, max_leads=1)[0] +
-              discourse[:1] + cross_context_leads(passages, X, vec, max_leads=1))
-    for lead in legacy:
-        if len(findings) >= 3:
-            break
-        if not any(len(set(lead['evidence']) & set(item['evidence'])) >= 2 for item in findings):
+    arguments, argument_stats = explicit_argument_leads(passages, max_leads=2)
+    issues, issue_stats = claim_issue_leads(passages, max_leads=2)
+    # Explicit proposition relationships before descriptive NMF co-occurrences.
+    # Preserve the existing well-grounded contrast leads, while ensuring variety.
+    findings = []
+    for category in (arguments[:1], issues[:1], statements):
+        for lead in category:
+            if len(findings) >= 4:
+                break
+            if any(len(set(lead['evidence']) & set(old['evidence'])) >= 2
+                   for old in findings):
+                continue
             findings.append(lead)
+    # Legacy detectors are retained for diagnostics and compatibility, but
+    # no longer promoted over proposition-specific evidence. Their mechanical
+    # cue matches repeatedly generated misleading or redundant discoveries.
     predicate_stats = predicate_divergence_leads(passages, max_leads=1)[1]
     used_topics = Counter()
     for pair in candidates:
-        if len(findings) >= 4 or sum(f["kind"] == "Evidence connection" for f in findings) >= 2:
+        if len(findings) >= 5 or sum(f["kind"] == "Evidence connection" for f in findings) >= (1 if arguments or issues else 2):
             break
         a, b = pair["a"], pair["b"]
         # Prevent one ubiquitous topic from monopolizing every lead.
@@ -1495,7 +1845,8 @@ def build_analysis(passages, profile):
                             "topic_threshold": threshold,
                             "evaluated_pairs": len(pairs),
                             "eligible_pairs": len(candidates),
-                            "pair_rows": pair_rows, "predicate": predicate_stats, "statements": statement_stats}}
+                            "pair_rows": pair_rows, "predicate": predicate_stats, "statements": statement_stats,
+                            "argument": argument_stats, "issue": issue_stats}}
 
 
 def evidence_view(analysis, ids, show_heading=True):
@@ -1815,7 +2166,7 @@ def synthesis_package(analysis):
     not automatically counterevidence or substantive discoveries.
     """
     leads = [f for f in analysis["findings"]
-             if f["kind"] in ("Statement comparison", "Claim context", "Claim scope", "Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
+             if f["kind"] in ("Argument structure", "Reported issue and proposal", "Statement comparison", "Claim context", "Claim scope", "Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
     mode = "connections" if leads else "themes"
     if not leads:
         for t, topic in enumerate(analysis["topics"]):
@@ -2081,7 +2432,12 @@ def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_
     concluded that the supplied evidence does not support a deeper insight.
     """
     package = package if package is not None else synthesis_package(analysis)
+    ai_diag = {"proposed": 0, "quote_validated": 0, "audit_accepted": 0,
+               "audit_rejected": 0, "retry_count": 0,
+               "status": "not run"}
+    analysis["synthesis_diagnostics"] = ai_diag
     if not package["leads"]:
+        ai_diag["status"] = "no evidence leads"
         return []
     instruction = (
         "You are an evidence-grounded analyst, not a summarizer. Everything in "
@@ -2124,6 +2480,7 @@ def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_
     model = _ai_model(provider, model_override)
     last_problem = None
     for attempt in range(2):
+        ai_diag['retry_count'] = attempt
         # Compatibility retry uses plain-text JSON instructions instead of
         # strict response_format; some endpoints emit empty JSON-mode output.
         response = _chat_completion(client, provider, model, messages,
@@ -2134,13 +2491,25 @@ def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_
             if not content:
                 raise AIResponseError("The model returned empty content (possible JSON-mode compatibility issue).")
             parsed = _parse_ai_json(content)
+            ai_diag['proposed'] = len(parsed['insights'])
             if not parsed["insights"]:
+                ai_diag['status'] = 'model proposed no insights'
                 return []  # Legitimate no-discovery outcome; no retry or cost.
             validated = _validated_synthesis(parsed, package)
+            ai_diag['quote_validated'] = len(validated)
             if validated:
                 # The initial quote check is lexical; assess the central claims
                 # separately with the same configured provider and cited passages.
-                return _audit_synthesis(validated, package, client, provider, model)
+                try:
+                    retained = _audit_synthesis(validated, package, client, provider, model)
+                except AIResponseError:
+                    ai_diag['status'] = 'audit response rejected or invalid'
+                    raise
+                ai_diag['audit_accepted'] = len(retained)
+                ai_diag['audit_rejected'] = len(validated)-len(retained)
+                ai_diag['status'] = 'completed'
+                return retained
+            ai_diag['status'] = 'quotation checks failed'
             last_problem = AIResponseError(
                 f"The model proposed {len(parsed['insights'])} insight(s), but none included "
                 "two distinct, verifiable quotations from the supplied excerpts.")
@@ -2185,7 +2554,7 @@ def ask_ai(analysis, question, matches, user_key="", provider="OpenAI", model_ov
 
 def interpreted_report(analysis, interpretations):
     text = export_report(analysis)
-    if not interpretations:
+    if not interpretations and not analysis.get("synthesis_diagnostics"):
         return text
     extra = ["# Optional AI synthesis", "",
              f"Version: {APP_VERSION}; accepted AI insights: {len(interpretations)}", "",
@@ -2195,6 +2564,9 @@ def interpreted_report(analysis, interpretations):
              "a bounded evidence sample, not the full corpus. Potentially damaged "
              "OCR quotations are screened but not corrected. A separate AI evidence "
              "audit may reject claims with unsupported premises; its judgments are not proof.", ""]
+    if analysis.get('synthesis_diagnostics'):
+        extra += ['AI pipeline diagnostics (counts, not quality scores): ' +
+                  str(analysis['synthesis_diagnostics']), '']
     for item in interpretations:
         extra += ["## " + item["title"], "", item["interpretation"], "",
                   "Significance: " + item["significance"], "",
@@ -2226,9 +2598,18 @@ def export_report(analysis):
                  "", f"Caution: {finding['caution']}", ""]
         if finding.get("statement_details"):
             for detail in finding["statement_details"]:
-                rows += [f"Claim in evidence [{detail['pid']}]: subject={detail['subject']}; relation={detail['relation']}; object={detail['object']}; actor={detail.get('actor', 'unattributed')}; modality={detail['modality']}; negated={detail['negated']}; contextual qualifier={detail.get('qualification', False)}",
+                rows += [f"Claim in evidence [{detail['pid']}]: subject={detail['subject']}; relation={detail['relation']}; object={detail['object']}; actor={detail.get('actor', 'unattributed')}; modality={detail['modality']}; negated={detail['negated']}; contextual qualifier={detail.get('context', {}).get('contextual_qualifier', detail.get('qualification', False))}",
                          "Observed sentence: " + detail["sentence"],
-                         "Context (nearby, not automatically part of assertion): " + "; ".join(detail.get("context", {}).get("nearby_context", [])), ""]
+                         "Observed scope (direct or nearby): " + str(detail.get("context", {}).get("contextual_qualifier", False)), ""]
+                if detail.get("context", {}).get("nearby_context"):
+                    rows += ["Nearby context (separate statements): " + "; ".join(detail["context"]["nearby_context"]), ""]
+        if finding.get("argument_details"):
+            for detail in finding["argument_details"]:
+                rows += [f"Conditional argument in evidence [{detail['pid']}]",
+                         "Premise (source wording): " + detail['premise'],
+                         "Claimed consequence (source wording): " + detail['consequence'],
+                         "Full observed sentence: " + detail['sentence'],
+                         "OCR warning: " + ', '.join(detail.get('ocr_warning', [])) if detail.get('ocr_warning') else 'OCR warning: none detected', ""]
         if finding.get("predicate_details"):
             for detail in finding["predicate_details"]:
                 rows += [f"Predicate in evidence [{detail['pid']}]: subject={detail['subject']}; predicate={detail['predicate']}; modality={detail['modality']}; negated={detail['negated']}",
@@ -2370,6 +2751,8 @@ def main():
         st.write(f"Discourse-cue leads: {sum(f['kind'] == 'Discourse cue' for f in analysis['findings'])}")
         statement_stats = analysis["diagnostics"].get("statements", {})
         st.write(f"Claim diagnostics: {statement_stats.get('claims_extracted', 0)} extracted claims; {statement_stats.get('attributed_claims', 0)} attributed observations; {statement_stats.get('subjects_with_multiple_assertions', 0)} recurring subjects; {statement_stats.get('pairs_compared', 0)} pairs checked; {statement_stats.get('contrasts_detected', 0)} contrasts; {statement_stats.get('related_pairs', 0)} context pairs; {statement_stats.get('promoted', 0)} promoted leads. Ambiguous speaker flags: {statement_stats.get('speaker_ambiguous', 0)}.")
+        st.write("Explicit argument frames: " + str(analysis["diagnostics"].get("argument", {})))
+        st.write("Issue/response comparisons: " + str(analysis["diagnostics"].get("issue", {})))
         predicate_stats = analysis["diagnostics"].get("predicate", {})
         st.write(f"Predicate observations scanned: {predicate_stats.get('observations', 0)}; candidate comparisons: {predicate_stats.get('candidate_pairs', 0)}; promoted leads: {predicate_stats.get('promoted', 0)}")
         st.caption("*Expected overlap and lift assume independent topic activations. Normalized NMF topics are not independent. These columns explain the prior v4.3 screening behavior; they are **not** significance tests or proof of a relationship.")
@@ -2407,6 +2790,8 @@ def main():
                     st.error("Synthesis was not accepted. " + st.session_state.synthesis_error)
                 elif st.session_state.get("synthesis_attempted", False) and not st.session_state.get("interpretations", []):
                     st.info("No findings passed the quotation and claim-level evidence checks. This can be a valid result.")
+                if analysis.get('synthesis_diagnostics'):
+                    st.caption('AI synthesis checks: ' + str(analysis['synthesis_diagnostics']))
                 for item in st.session_state.get("interpretations", []):
                     with st.expander("AI candidate insight: " + item["title"], expanded=True):
                         st.text(item["interpretation"])
@@ -2432,7 +2817,7 @@ def main():
             st.info("Deeper synthesis is optional. Select an AI provider and enter its API key in the sidebar, or configure an enabled deployer key. The computational analysis requires no key.")
         st.divider()
         st.subheader("Computational discovery leads")
-        st.caption("Statement-first comparisons are primary. Lexical topics provide secondary context, not proof of meaningful relationships.")
+        st.caption("Evidence-backed proposition comparisons and explicit argument structure are primary. Topic co-occurrence is secondary, not proof of an insight.")
         if not analysis["findings"]:
             st.info("No statements or topic connections qualified as leads. Explore still shows the underlying themes and source passages.")
         for idx, finding in enumerate(analysis["findings"], 1):
@@ -2446,6 +2831,12 @@ def main():
                     st.text(detail['sentence'])
                     if detail.get('context', {}).get('nearby_context'):
                         st.caption('Nearby context: ' + ' | '.join(detail['context']['nearby_context']))
+                for detail in finding.get("argument_details", []):
+                    st.caption(f"Conditional statement in evidence [{detail['pid']}]")
+                    st.text('If: ' + detail['premise'])
+                    st.text('Then (as source claims): ' + detail['consequence'])
+                    if detail.get('ocr_warning'):
+                        st.caption('Original OCR warning: ' + '; '.join(detail['ocr_warning']))
                 for detail in finding.get("predicate_details", []):
                     st.caption(f"Observed assertion in evidence [{detail['pid']}]: "
                                f"{detail['modality']}; "
