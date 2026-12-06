@@ -20,7 +20,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.6.1"
+APP_VERSION = "4.6.2"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -1069,11 +1069,68 @@ def _claim_topic_overlap(a, b):
     return both - generic
 
 
+# Context is a descriptive attachment to a claim, not an inferred truth condition.
+# Limit carry-over to the same source passage and its nearest sentences.
+_CONTEXT_CUES = re.compile(r'\b(?:january|february|march|april|may|june|july|august|september|october|november|december|during|after|before|following|until|when|unless|if|only|updated|replaced|earlier|previous|emergency|incident|migration|risk|scope|applies)\b|\b(?:19|20)\d{2}\b', re.I)
+_CONDITION_CUES = re.compile(r'\b(?:during|after|before|when|unless|if|only|until|provided|following|under|while|upon)\b', re.I)
+_MONTHS = re.compile(r'\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\b', re.I)
+
+
+def _context_for_claim(passage, sentence, obs):
+    """Retain nearby contextual evidence, without transferring its truth to the claim."""
+    sentences = _sentences(passage.text)
+    target = next((k for k, part in enumerate(sentences) if part == sentence), None)
+    if target is None:
+        target = next((k for k, part in enumerate(sentences) if sentence in part or part in sentence), None)
+    neighbors = []
+    if target is not None:
+        for k in (target - 1, target + 1):
+            if 0 <= k < len(sentences) and _CONTEXT_CUES.search(sentences[k]) or (0 <= k < len(sentences) and _MONTHS.search(sentences[k])):
+                neighbors.append(sentences[k][:330])
+    # The direct sentence may contain a scoped prepositional phrase even when
+    # the older, modal-based extractor called it unqualified.
+    direct = bool(_CONDITION_CUES.search(sentence))
+    dates = []
+    for part in [sentence] + neighbors:
+        for match in re.finditer(r'\b(?:19|20)\d{2}\b|\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\b', part, re.I):
+            # A statute's name, e.g. 'Chief Financial Officers Act of 1990',
+            # is not a date governing the current assertion.
+            prefix = part[max(0, match.start()-12):match.start()]
+            if re.search(r'\bAct\s+of\s+$', prefix, re.I):
+                continue
+            dates.append(match.group(0))
+    return {'direct_condition': direct, 'nearby_context': neighbors[:2],
+            'time_markers': list(dict.fromkeys(dates))[:5],
+            'contextual_qualifier': bool(direct or any(_CONTEXT_CUES.search(n) for n in neighbors) or obs.get('qualification'))}
+
+
+def _reported_quantities(obj):
+    """Do not confuse legislation years with quantities of agencies.
+
+    This remains a lexical number screen, not a general unit parser.
+    """
+    result = set()
+    for m in re.finditer(r'\b\d{1,6}(?:,\d{3})*\b', obj):
+        value = m.group()
+        if re.fullmatch(r'(?:19|20)\d{2}', value):
+            continue  # reject ambiguous calendar/Act year as a count
+        result.add(value)
+    return result
+
+
+def _claim_conditions_differ(a, b):
+    ca, cb = a.get('context', {}), b.get('context', {})
+    return bool((ca.get('direct_condition') != cb.get('direct_condition')) or
+                (ca.get('time_markers') != cb.get('time_markers')) or
+                (ca.get('nearby_context') != cb.get('nearby_context') and
+                 (ca.get('contextual_qualifier') or cb.get('contextual_qualifier'))))
+
+
 def _claim_detail(p, claim):
     return {'pid': p.pid, 'subject': claim['subject'], 'relation': claim['relation'],
             'object': claim['object'], 'actor': claim['actor'],
             'modality': claim['modal'], 'negated': claim['negative'],
-            'qualification': claim['qualification'], 'pattern': claim['pattern'],
+            'qualification': claim['qualification'], 'context': claim.get('context', {}), 'pattern': claim['pattern'],
             'sentence': claim['sentence']}
 
 
@@ -1118,6 +1175,7 @@ def statement_first_leads(passages, max_leads=4):
                 if obs['uncertain']:
                     uncertain += 1
                     continue
+                obs['context'] = _context_for_claim(p, sentence, obs)
                 by_subject[obs['subject']].append((i, obs))
     comparisons, repeated = [], []
     checked = 0
@@ -1129,8 +1187,8 @@ def statement_first_leads(passages, max_leads=4):
             for j, b in observations[x+1:]:
                 if i == j:
                     continue
-                counts_a = set(re.findall(r'\b\d{1,4}\b', a['object']))
-                counts_b = set(re.findall(r'\b\d{1,4}\b', b['object']))
+                counts_a = _reported_quantities(a['object'])
+                counts_b = _reported_quantities(b['object'])
                 shared_terms = _claim_topic_overlap(a, b)
                 scope_comparison = (a['actor'] != 'unattributed' and a['actor'] == b['actor']
                     and counts_a and counts_b and counts_a != counts_b
@@ -1150,6 +1208,10 @@ def statement_first_leads(passages, max_leads=4):
                     if not (bool(marker.search(a['object'])) != bool(marker.search(b['object']))):
                         diff = ''
                 if diff:
+                    # Reward a comparison whose passages explicitly disclose
+                    # different operating conditions; do not call it a contradiction.
+                    if _claim_conditions_differ(a, b):
+                        strength += .22
                     comparisons.append((strength, 'contrast', subject, diff, i, j, a, b))
                 elif scope_comparison:
                     numbers = ', '.join(sorted(counts_a | counts_b))
@@ -1160,7 +1222,10 @@ def statement_first_leads(passages, max_leads=4):
                 shared = _claim_topic_overlap(a,b)
                 repeated_report = (a['actor'] != 'unattributed' and a['actor'] == b['actor']
                                    and a['relation'] == b['relation'] and len(shared) >= 1)
-                if (not diff and not scope_comparison and (len(shared) >= 2 or repeated_report) and
+                near_duplicate = (a['relation'] == b['relation'] and
+                                  len(shared) / max(1, min(len(a['words']), len(b['words']))) >= .72)
+                if (not diff and not scope_comparison and not near_duplicate and
+                        (len(shared) >= 2 or repeated_report) and
                         (a['relation'] != b['relation'] or a['modal'] != b['modal'] or repeated_report) and
                         len(a['words']) >= 3 and len(b['words']) >= 3):
                     candidate = (min(len(shared),4) * .20 + .9,
@@ -1168,9 +1233,19 @@ def statement_first_leads(passages, max_leads=4):
                     repeated.append(candidate)
     comparisons.sort(key=lambda x:(-x[0],x[2],x[4],x[5]))
     repeated.sort(key=lambda x:(-x[0],x[2],x[4],x[5]))
-    # Prioritize strong literal contrasts, then descriptive same-subject claims.
+    # Reserve room for relational diversity. A third easy negation should not
+    # automatically displace a well-supported increase/reduce observation.
+    polarity = [v for v in comparisons if v[1] == 'contrast' and
+                'opposite grammatical polarity' in v[3]]
+    actions = [v for v in comparisons if v[1] == 'contrast' and
+               'opposing action verbs' in v[3]]
+    others = [v for v in comparisons if v not in polarity and v not in actions]
+    ordered = []
+    if max_leads >= 3 and polarity and actions:
+        ordered = polarity[:2] + actions[:1]
+    ordered += [v for v in comparisons + repeated if v not in ordered]
     results=[]
-    for score, kind, subject, marker, i, j, a, b in comparisons + repeated:
+    for score, kind, subject, marker, i, j, a, b in ordered:
         if len(results) >= max_leads:
             break
         if subject in seen:
@@ -2152,7 +2227,8 @@ def export_report(analysis):
         if finding.get("statement_details"):
             for detail in finding["statement_details"]:
                 rows += [f"Claim in evidence [{detail['pid']}]: subject={detail['subject']}; relation={detail['relation']}; object={detail['object']}; actor={detail.get('actor', 'unattributed')}; modality={detail['modality']}; negated={detail['negated']}; contextual qualifier={detail.get('qualification', False)}",
-                         "Observed sentence: " + detail["sentence"], ""]
+                         "Observed sentence: " + detail["sentence"],
+                         "Context (nearby, not automatically part of assertion): " + "; ".join(detail.get("context", {}).get("nearby_context", [])), ""]
         if finding.get("predicate_details"):
             for detail in finding["predicate_details"]:
                 rows += [f"Predicate in evidence [{detail['pid']}]: subject={detail['subject']}; predicate={detail['predicate']}; modality={detail['modality']}; negated={detail['negated']}",
@@ -2368,6 +2444,8 @@ def main():
                 for detail in finding.get("statement_details", []):
                     st.caption(f"Claim [{detail['pid']}]: {detail['subject']} / {detail['relation']} / {detail['object']} (actor: {detail.get('actor', 'unattributed')}; {detail['modality']}; {'negated' if detail['negated'] else 'affirmative'})")
                     st.text(detail['sentence'])
+                    if detail.get('context', {}).get('nearby_context'):
+                        st.caption('Nearby context: ' + ' | '.join(detail['context']['nearby_context']))
                 for detail in finding.get("predicate_details", []):
                     st.caption(f"Observed assertion in evidence [{detail['pid']}]: "
                                f"{detail['modality']}; "
