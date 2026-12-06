@@ -1,7 +1,6 @@
 """Signal Foundry v4 - evidence-first text discovery, Streamlit Community Cloud."""
 from __future__ import annotations
 
-import csv
 import hashlib
 import io
 import json
@@ -20,7 +19,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.3.0"
+APP_VERSION = "4.4.0"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -33,9 +32,6 @@ PROFILES = {
     "News & Public Discourse": "Emphasize framing, competing narratives, claims, and shifts across sources.",
 }
 STOP = set(ENGLISH_STOP_WORDS) | {"would", "could", "also", "said", "says", "just", "really", "like", "yeah", "okay", "thing", "things"}
-NEGATIONS = re.compile(r"\b(?:no|not|never|none|cannot|can't|isn't|aren't|wasn't|weren't|doesn't|don't|didn't|without|lack|lacks|failed|failure)\b", re.I)
-CONTRAST = re.compile(r"\b(?:but|however|although|whereas|despite|yet|instead|nevertheless|on the other hand|rather than)\b", re.I)
-CAUSAL = re.compile(r"\b(?:because|therefore|leads? to|results? in|due to|caused? by|consequently|as a result)\b", re.I)
 WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z'-]{2,}")
 
 @dataclass
@@ -44,6 +40,7 @@ class Passage:
     source: str
     location: str
     text: str
+    ordinal: int = 0  # source-local order; global IDs are interleaved across files
 
 
 def clean_text(value):
@@ -103,40 +100,19 @@ def split_paragraph(text, target=850):
 
 
 def diverse_evidence(indices, X, passages, limit=4):
-    """Select nonduplicative evidence spread across the source, not just top scores."""
+    """Choose varied examples; source-local order matters when files interleave."""
     selected = []
     for idx in indices:
         i = int(idx)
-        if any(passages[i].source == passages[j].source and abs(i-j) <= 2 for j in selected):
+        if any(passages[i].source == passages[j].source and
+               abs(passages[i].ordinal - passages[j].ordinal) <= 2 for j in selected):
             continue
-        if selected:
-            sim = cosine_similarity(X[i], X[selected]).max()
-            if sim > .83:
-                continue
+        if selected and float(cosine_similarity(X[i], X[selected]).max()) > .83:
+            continue
         selected.append(i)
         if len(selected) >= limit:
             break
     return selected
-
-
-def topic_sentence(text, terms):
-    """Extract a complete representative sentence; never invent a claim."""
-    sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z\"'0-9])", text)
-    terms = [t.lower() for t in terms if len(t) > 3]
-    ranked = sorted(sentences, key=lambda x: (sum(bool(re.search(r"\b" + re.escape(t) + r"\b", x, re.I)) for t in terms), min(len(x), 300)), reverse=True)
-    for sentence in ranked:
-        if 45 <= len(sentence) <= 420:
-            return sentence
-    return (sentences[0][:317].rsplit(" ", 1)[0] + "…") if len(sentences[0]) > 320 else sentences[0]
-
-
-def relationship_brief(a, b, passages, evidence):
-    """An evidence-first lead, not a generated semantic conclusion."""
-    first = topic_sentence(passages[evidence[0]].text, a["terms"][:4] + b["terms"][:4])
-    second = topic_sentence(passages[evidence[1]].text, a["terms"][:4] + b["terms"][:4]) if len(evidence) > 1 else ""
-    return ("The selected passages discuss these subjects together. Representative statements: "
-            + f'“{first}”' + (f' and “{second}”' if second and second != first else "")
-            + ". These are source excerpts, not an inferred explanation; inspect the evidence to assess the relationship.")
 
 
 def parse_file(filename, blob):
@@ -221,6 +197,7 @@ def make_passages(files, pasted):
                         yield location, segment
         streams.append((source, iter(segments())))
     seen_by_source = defaultdict(set)
+    source_ordinals = Counter()
     total_chars = 0
     while streams:
         source, iterator = streams.popleft()
@@ -239,7 +216,8 @@ def make_passages(files, pasted):
         if len(passages) >= MAX_PASSAGES or total_chars + len(segment) > MAX_TOTAL_CHARS:
             issues.append("Input truncated at the processing limit; results reflect only retained passages. Source coverage may be incomplete.")
             break
-        passages.append(Passage(len(passages) + 1, source, location, segment))
+        source_ordinals[source] += 1
+        passages.append(Passage(len(passages) + 1, source, location, segment, source_ordinals[source]))
         total_chars += len(segment)
     return passages, list(dict.fromkeys(issues))
 
@@ -252,8 +230,75 @@ def keywords(text, n=6):
     return list(dict.fromkeys(tokens(text)))[:n]
 
 
+def _topic_pair_diagnostics(norm_w, valid, passages, topics, X):
+    """Screen all pairs. Independent-overlap expectations are descriptive only.
+
+    NMF row weights sum to one and so are compositional. Positive independence
+    lift / Fisher significance are inappropriate mandatory gates for these data.
+    """
+    k = norm_w.shape[1]
+    # More selective than a uniform mixture: topic presence above 1/k alone
+    # would select maximally ambiguous passages.
+    threshold = max(.18, 1.25 / k)
+    active = (norm_w >= threshold) & valid[:, None]
+    n = int(valid.sum())
+    pairs = []
+    for a in range(k):
+        for b in range(a + 1, k):
+            one, two = active[:, a], active[:, b]
+            shared = np.flatnonzero(one & two)
+            na, nb, overlap = int(one.sum()), int(two.sum()), len(shared)
+            expected = na * nb / max(1, n)
+            lift = float(overlap / expected) if expected else 0.0
+            top_a = set(topics[a]["terms"][:5])
+            top_b = set(topics[b]["terms"][:5])
+            duplicate_terms = len(top_a & top_b) >= 2
+            eligible = [int(i) for i in shared if len(tokens(passages[i].text)) >= 10]
+            pairs.append({"a": a, "b": b, "A": na, "B": nb, "overlap": overlap,
+                          "expected": expected, "lift": lift,
+                          "eligible": eligible, "duplicate_terms": duplicate_terms})
+    return pairs, active, threshold
+
+
+def _anchored_terms(text, terms):
+    """Count distinct topic terms present verbatim, not substrings."""
+    value = text.lower()
+    return sum(bool(re.search(r"(?<!\w)" + re.escape(term.lower()) + r"(?!\w)", value))
+               for term in terms[:5])
+
+
+def _select_pair_evidence(eligible, norm_w, a, b, X, passages, topic_a, topic_b, limit=3):
+    """Select cross-source / cross-section evidence without claiming semantic proof."""
+    ranked = []
+    for i in eligible:
+        p = passages[i]
+        both = float(min(norm_w[i, a], norm_w[i, b]))
+        left = _anchored_terms(p.text, topic_a["terms"])
+        right = _anchored_terms(p.text, topic_b["terms"])
+        # Extra credit for explicit vocabulary from *both* topics, while
+        # allowing the NMF model to catch paraphrases and alternative wording.
+        anchor_bonus = .035 * min(left, 2) + .035 * min(right, 2)
+        length_penalty = .04 if len(p.text) < 130 else 0
+        ranked.append((both + anchor_bonus - length_penalty, i))
+    ranked.sort(reverse=True)
+    order = [i for _, i in ranked]
+    picked = diverse_evidence(order, X, passages, limit)
+    if len(picked) < 2:
+        # Repeated content sometimes dominates a narrow corpus. Keep the lead
+        # only if at least two different pieces of evidence can be shown.
+        picked = []
+        for i in order:
+            if all(passages[i].source != passages[j].source or
+                   abs(passages[i].ordinal - passages[j].ordinal) > 1 for j in picked):
+                if not picked or float(cosine_similarity(X[i], X[picked]).max()) < .96:
+                    picked.append(i)
+            if len(picked) >= limit:
+                break
+    return picked
+
+
 def build_analysis(passages, profile):
-    """Transparent, local-only computational analysis; findings are candidates, not verified claims."""
+    """Find general-purpose evidence leads; never equate topic mixtures with meaning."""
     texts = [p.text for p in passages]
     if len(texts) < 2:
         raise ValueError("Provide at least two substantive passages for comparative discovery.")
@@ -266,128 +311,151 @@ def build_analysis(passages, profile):
     if X.shape[1] < 2:
         raise ValueError("Not enough varied language remains after text filtering.")
     term_weights = np.asarray(X.sum(axis=0)).ravel()
-    term_order = np.argsort(-term_weights)
-    common = [(str(terms[i]), round(float(term_weights[i]), 3)) for i in term_order[:40]]
-    # Latent themes are descriptive topic clusters, not a semantic truth detector.
+    common = [(str(terms[i]), round(float(term_weights[i]), 3)) for i in np.argsort(-term_weights)[:40]]
     topic_count = min(7, max(2, int(round(math.sqrt(len(texts) / 3)))), X.shape[0], X.shape[1])
     nmf = NMF(n_components=topic_count, init="nndsvda", random_state=42, max_iter=350)
     W = nmf.fit_transform(X)
     H = nmf.components_
+    row_sq = np.asarray(X.multiply(X).sum(axis=1)).ravel()
+    row_mass = W.sum(axis=1)
+    valid = (row_sq > 1e-12) & (row_mass > 1e-12)
+    norm_w = np.divide(W, row_mass[:, None], out=np.zeros_like(W), where=row_mass[:, None] > 1e-12)
     topics = []
     for t in range(topic_count):
-        order = np.argsort(-H[t])[:7]
-        ids = np.argsort(-W[:, t])[:min(5, len(texts))]
-        topics.append({"name": " · ".join(str(terms[i]) for i in order[:3]),
-                       "terms": [str(terms[i]) for i in order],
-                       "support": int(sum(np.argmax(W, axis=1) == t)),
-                       "evidence": [int(i) for i in ids if W[i, t] > 0]})
+        top_ids = np.argsort(-H[t])[:7]
+        ranked = np.argsort(-W[:, t])[:min(6, len(texts))]
+        topics.append({"name": " 路 ".join(str(terms[i]) for i in top_ids[:3]),
+                       "terms": [str(terms[i]) for i in top_ids],
+                       "support": int(((np.argmax(W, axis=1) == t) & valid).sum()),
+                       "evidence": [int(i) for i in ranked if valid[i] and W[i, t] > 0]})
     sources = sorted({p.source for p in passages})
-    findings = []
-    # Topic associations: exceed corpus-specific baseline, then compare observed
-    # overlap with independent expectation. These are associations, not explanations.
-    from scipy.stats import fisher_exact
-    row_mass = W.sum(axis=1)
-    valid = (np.asarray(X.multiply(X).sum(axis=1)).ravel() > 1e-12) & (row_mass > 1e-12)
-    norm_w = np.divide(W, row_mass[:, None], out=np.zeros_like(W), where=row_mass[:, None] > 1e-12)
-    topic_threshold = max(0.16, 1.10 / topic_count)
-    active = (norm_w > topic_threshold) & valid[:, None]
-    n_valid = int(valid.sum())
+    pairs, active, threshold = _topic_pair_diagnostics(norm_w, valid, passages, topics, X)
+
     candidates = []
-    if n_valid >= 8:
-        for a in range(topic_count):
-            for b in range(a + 1, topic_count):
-                top_a, top_b = set(topics[a]["terms"][:5]), set(topics[b]["terms"][:5])
-                if len(top_a & top_b) >= 2:
-                    continue
-                a_mask, b_mask = active[:, a], active[:, b]
-                pair = a_mask & b_mask
-                na, nb, nab = int(a_mask.sum()), int(b_mask.sum()), int(pair.sum())
-                if nab < 4 or na == 0 or nb == 0:
-                    continue
-                expected = na * nb / n_valid
-                lift = nab / max(expected, 1e-12)
-                if lift <= 1.15:
-                    continue
-                table = [[nab, na - nab], [nb - nab, n_valid - na - nb + nab]]
-                if min(table[1]) < 0:
-                    continue
-                _, pval = fisher_exact(table, alternative="greater")
-                eligible = [int(i) for i in np.where(pair)[0] if len(tokens(texts[i])) >= 20]
-                if len(eligible) < 4:
-                    continue
-                eligible.sort(key=lambda i: min(norm_w[i, a], norm_w[i, b]), reverse=True)
-                selected = diverse_evidence(eligible, X, passages, 4)
-                if len(selected) < 2:
-                    continue
-                source_count = len({passages[i].source for i in eligible})
-                # Prefer distinctive, repeated associations without conflating p with importance.
-                score = math.log1p(lift) * math.log1p(nab) * (1 + .12 * math.log1p(source_count))
-                candidates.append({"score": score, "a": a, "b": b, "selected": selected,
-                                   "support": nab, "expected": expected, "lift": lift,
-                                   "p": pval, "source_count": source_count})
-    # Benjamini-Hochberg adjustment across all evaluated topic pairs.
-    m = topic_count * (topic_count - 1) // 2
-    ordered = sorted(candidates, key=lambda c: c["p"])
-    running = 1.0
-    for rank in range(len(ordered) - 1, -1, -1):
-        c = ordered[rank]
-        running = min(running, c["p"] * m / (rank + 1))
-        c["q"] = min(1.0, running)
-    candidates.sort(key=lambda c: c["score"], reverse=True)
-    for c in candidates[:5]:
-        a, b, selected = c["a"], c["b"], c["selected"]
+    for pair in pairs:
+        a, b = pair["a"], pair["b"]
+        eligible = pair["eligible"]
+        if pair["duplicate_terms"]:
+            pair["decision"] = "Shared topic vocabulary"
+            continue
+        if len(eligible) < 5:
+            pair["decision"] = "Fewer than five substantive co-expressions"
+            continue
+        selected = _select_pair_evidence(eligible, norm_w, a, b, X, passages, topics[a], topics[b])
+        if len(selected) < 2:
+            pair["decision"] = "Insufficient distinct evidence"
+            continue
+        pair["decision"] = "Eligible exploratory lead"
+        pair["selected"] = selected
+        # A descriptive ranking, not a p-value, confidence, or causal claim.
+        mean_balance = float(np.mean([min(norm_w[i, a], norm_w[i, b]) for i in selected]))
+        both_anchors = sum(int(_anchored_terms(passages[i].text, topics[a]["terms"]) > 0 and
+                               _anchored_terms(passages[i].text, topics[b]["terms"]) > 0)
+                           for i in selected)
+        unique_sources = len({passages[i].source for i in eligible})
+        # Reward distinct source regions, not merely passages immediately next
+        # to one another. Different documents automatically count separately.
+        # Count separate stretches of evidence, without arbitrary fixed bins.
+        positions = defaultdict(list)
+        for i in eligible:
+            positions[passages[i].source].append(passages[i].ordinal)
+        regions = 0
+        for ordinals in positions.values():
+            previous = None
+            for ordinal in sorted(set(ordinals)):
+                if previous is None or ordinal - previous > 3:
+                    regions += 1
+                previous = ordinal
+        pair["source_count"] = unique_sources
+        pair["regions"] = regions
+        pair["anchor_count"] = both_anchors
+        pair["score"] = (math.log1p(len(eligible)) * (0.40 + mean_balance) *
+                         (0.80 + 0.15 * min(regions, 5) / 5) *
+                         (0.85 + 0.15 * both_anchors / len(selected)) *
+                         (1.0 + 0.07 * min(unique_sources - 1, 4)))
+        candidates.append(pair)
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    findings = []
+    used_topics = Counter()
+    for pair in candidates:
+        if len([f for f in findings if f["kind"] == "Evidence connection"]) >= 5:
+            break
+        a, b = pair["a"], pair["b"]
+        # Prevent one ubiquitous topic from monopolizing every lead.
+        if max(used_topics[a], used_topics[b]) >= 3:
+            pair["decision"] = "Deferred: repetitive topic coverage"
+            continue
+        selected = pair["selected"]
+        # Do not display two nearly identical leads with the same evidence.
+        if any(len(set(selected) & set(f["evidence"])) >= 2
+               for f in findings if f["kind"] == "Evidence connection"):
+            pair["decision"] = "Deferred: repetitive evidence"
+            continue
+        used_topics[a] += 1
+        used_topics[b] += 1
+        pair["decision"] = "Selected"
         left, right = topics[a], topics[b]
-        label_a, label_b = ", ".join(left["terms"][:2]), ", ".join(right["terms"][:2])
-        findings.append({"kind": "Evidence connection",
-                         "title": f"Investigate: {label_a} / {label_b}",
-                         "summary": relationship_brief(left, right, passages, selected),
-                         "evidence": selected[:3], "source_count": c["source_count"],
-                         "strength": c["score"], "cooccurrences": c["support"],
-                         "diagnostic": f"Observed in {c['support']} passages (expected {c['expected']:.1f} under independence); lift {c['lift']:.2f}; adjusted p {c['q']:.3g}. Association only, not semantic validation.",
-                         "caution": "Source quotations are observations, not a validated synthesis. Use optional AI interpretation for a proposed explanation."})
-    # Basic themes remain accessible under Explore, not as discoveries.
-    # Keep unusual passages as exploratory leads, not conclusions. Suppress fragments.
-    # Sparse neighbor similarity avoids constructing a large dense NxN matrix.
+        label_a = ", ".join(left["terms"][:2])
+        label_b = ", ".join(right["terms"][:2])
+        n = len(pair["eligible"])
+        summary = (f"These themes are both represented in {n} substantive passages "
+                   f"across {pair['regions']} separated stretch(es) of source text. "
+                   "Examine the excerpts to determine whether they express a shared "
+                   "argument, dependency, contrast, or merely overlapping subject matter.")
+        diagnostic = (f"Screening: {pair['overlap']} mixed-topic passages; "
+                      f"{pair['A']} / {pair['B']} passages activate each topic independently. "
+                      f"Exploratory lift {pair['lift']:.2f} (independence baseline "
+                      f"{pair['expected']:.1f}); NOT a significance or confidence score.")
+        findings.append({"kind": "Evidence connection", "title": f"Explore: {label_a} / {label_b}",
+                         "summary": summary, "evidence": selected,
+                         "source_count": pair["source_count"], "strength": pair["score"],
+                         "cooccurrences": pair["overlap"], "diagnostic": diagnostic,
+                         "caution": "NMF topics compete within passages. This is a candidate association, not a verified semantic relationship or causal claim."})
+
+    # Outliers remain a secondary, explicitly lexical finding. No NxN matrix.
     centroid = np.asarray(X.sum(axis=0)).ravel()
-    row_sq = np.asarray(X.multiply(X).sum(axis=1)).ravel()
-    density = np.asarray(X @ centroid).ravel() - row_sq
-    density = np.maximum(density / max(1, len(passages) - 1), 0)
+    density = np.maximum((np.asarray(X @ centroid).ravel() - row_sq) /
+                         max(1, len(passages)-1), 0)
     density[row_sq < 1e-12] = np.inf
     finite_density = density[np.isfinite(density)]
-    unusual_cutoff = float(np.percentile(finite_density, 15)) if len(finite_density) >= 10 else -1
+    cutoff = float(np.percentile(finite_density, 15)) if len(finite_density) >= 10 else -1
     for idx in np.argsort(density):
         i = int(idx)
-        if sum(f["kind"] == "Unusual language" for f in findings) >= 2:
+        if sum(f["kind"] == "Unusual language" for f in findings) >= 1:
+            break
+        if density[i] >= cutoff:
             break
         if len(tokens(passages[i].text)) < 35 or len(passages[i].text) < 180:
             continue
-        if density[i] >= unusual_cutoff:
-            break
-        # Distinctive passages that clearly connect to an existing lead are
-        # better investigated as context than presented as independent findings.
-        if any(cosine_similarity(X[i], X[f["evidence"]]).max() > .22 for f in findings if f["kind"] == "Evidence connection"):
+        if any(float(cosine_similarity(X[i], X[f["evidence"]]).max()) > .22
+               for f in findings if f["kind"] == "Evidence connection"):
             continue
         findings.append({"kind": "Unusual language",
                          "title": "Distinctive passage: " + ", ".join(keywords(passages[i].text, 4)),
-                         "summary": "This passage differs lexically from most of the collection. Its significance is unknown; it may simply be an example or digression.",
+                         "summary": "This passage differs in vocabulary from the collection. It may be a specialized example, an exception, or merely a digression.",
                          "evidence": [i], "source_count": 1, "strength": .25,
-                         "caution": "Unusual wording is not evidence of a minority viewpoint or a substantive discovery."})
-    # Remove duplicate findings with strongly overlapping evidence or near-identical titles.
-    unique = []
-    for f in findings:
-        sig = fingerprint(f["title"])
-        ev = set(f["evidence"])
-        if any((sig == fingerprint(g["title"])) or
-               (f["kind"] == g["kind"] and len(ev & set(g["evidence"])) >= 2)
-               for g in unique):
-            continue
-        unique.append(f)
-    priority = {"Evidence connection": 0, "Unusual language": 1}
-    findings = sorted(unique, key=lambda f: (priority[f["kind"]], -f["strength"]))
+                         "caution": "Lexical unusualness alone does not establish importance."})
+
+    # Every topic pair remains visible in diagnostic screening, including
+    # rejected, deferred, and selected pairs. No hidden significance gate.
+    pair_rows = []
+    for pair in sorted(pairs, key=lambda x: (-x["overlap"], x["a"], x["b"])):
+        pair_rows.append({"Topic A": topics[pair["a"]]["name"],
+                          "Topic B": topics[pair["b"]]["name"],
+                          "A active": pair["A"], "B active": pair["B"],
+                          "Both": pair["overlap"], "Substantive": len(pair["eligible"]),
+                          "Expected*": round(pair["expected"], 1),
+                          "Lift*": round(pair["lift"], 2),
+                          "Screening decision": pair.get("decision", "Not selected")})
     return {"passages": passages, "profile": profile, "topics": topics,
+            "source_ord_to_index": {(p.source, p.ordinal): i for i, p in enumerate(passages)},
             "findings": findings, "terms": common, "X": X, "vectorizer": vec,
             "sources": sources, "W": W, "pid_to_idx": {p.pid: i for i, p in enumerate(passages)},
-            "diagnostics": {"zero_vectors": int((~valid).sum()), "topic_threshold": topic_threshold}}
+            "diagnostics": {"zero_vectors": int((~valid).sum()),
+                            "topic_threshold": threshold,
+                            "evaluated_pairs": len(pairs),
+                            "eligible_pairs": len(candidates),
+                            "pair_rows": pair_rows}}
 
 
 def evidence_view(analysis, ids, show_heading=True):
@@ -395,8 +463,17 @@ def evidence_view(analysis, ids, show_heading=True):
     for i in ids:
         p = passages[int(i)]
         if show_heading:
-            st.caption(f"Evidence {p.pid} · {p.source} · {p.location}")
+            st.caption(f"Evidence {p.pid} 路 {p.source} 路 {p.location}")
         st.text(p.text)
+
+
+def neighboring_evidence(analysis, idx, window=1):
+    """Original adjacent passages from the same source, never global interleaving."""
+    passage = analysis["passages"][int(idx)]
+    locations = analysis["source_ord_to_index"]
+    return [locations[(passage.source, passage.ordinal + d)]
+            for d in range(-window, window + 1) if d != 0
+            and (passage.source, passage.ordinal + d) in locations]
 
 
 def search_evidence(analysis, query, n=6):
@@ -493,28 +570,42 @@ def interpreted_report(analysis, interpretations):
 
 
 def export_report(analysis):
-    rows = ["# Signal Foundry v4 · Discovery Report", "", f"Profile: {analysis['profile']}",
+    rows = ["# Signal Foundry v4 路 Discovery Report", "", f"Profile: {analysis['profile']}",
             f"Passages: {len(analysis['passages'])}; sources: {len(analysis['sources'])}",
             "", f"Version: {APP_VERSION}; zero-vocabulary passages: {analysis['diagnostics']['zero_vectors']}",
-            "", "Findings are exploratory leads, not verified conclusions. Optional AI interpretations are separate and require explicit consent.", ""]
+            "", "Findings are exploratory leads, not verified conclusions. Optional AI interpretations are separate and require explicit consent.",
+            "Statistical overlap measures are descriptive; normalized NMF topics are not independent, and lift must not be interpreted as relationship significance.", ""]
     for idx, finding in enumerate(analysis["findings"], 1):
         rows += [f"## {idx}. {finding['title']} ({finding['kind']})", "", finding["summary"],
                  "", finding.get("diagnostic", ""),
                  "", f"Caution: {finding['caution']}", ""]
         for i in finding["evidence"]:
             p = analysis["passages"][i]
-            rows += [f"> [{p.pid}] {p.source}, {p.location}: {p.text}", ""]
+            rows += [f"Evidence [{p.pid}] {p.source}, {p.location}:", "", "````text", p.text, "````", ""]
     return "\n".join(rows)
 
 
+def input_digest(files, pasted, profile):
+    """Hash current analysis inputs to prevent old AI consent carrying to new text."""
+    h = hashlib.sha256()
+    h.update(profile.encode("utf-8"))
+    h.update(pasted.encode("utf-8"))
+    for f in files or []:
+        h.update(f.name.encode("utf-8", errors="replace"))
+        h.update(f.getvalue())
+    return h.hexdigest()
+
+
 def main():
-    st.set_page_config(page_title="Signal Foundry v4", page_icon="🔎", layout="wide")
+    st.set_page_config(page_title="Signal Foundry v4", page_icon="馃攷", layout="wide")
     st.title("Signal Foundry v4")
     st.caption("Discover patterns. Examine evidence. Investigate deeper.")
     if "analysis" not in st.session_state:
         st.session_state.analysis = None
     if "analysis_issues" not in st.session_state:
         st.session_state.analysis_issues = []
+    if "input_digest" not in st.session_state:
+        st.session_state.input_digest = None
     with st.sidebar:
         st.header("Input")
         profile = st.selectbox("Analysis profile", list(PROFILES), help="Profiles guide interpretation; they do not exclude findings.")
@@ -528,9 +619,13 @@ def main():
                 st.session_state.analysis = None
                 st.session_state.analysis_issues = []
                 st.session_state.interpretations = []
+                st.session_state.input_digest = None
+                st.session_state.discovery_ai_consent = False
+                st.session_state.ai_consent = False
                 st.rerun()
         st.divider()
-        st.caption(f"Version {APP_VERSION} · No database · Local computational analysis")
+        st.caption(f"Version {APP_VERSION} 路 No database 路 Local computational analysis")
+    current_digest = input_digest(files or [], pasted, profile)
     if run:
         if not files and not pasted.strip():
             st.warning("Upload at least one file or paste some text.")
@@ -541,6 +636,7 @@ def main():
                 try:
                     analysis = build_analysis(passages, profile)
                     st.session_state.analysis = analysis
+                    st.session_state.input_digest = current_digest
                     st.session_state.interpretations = []
                     st.session_state.discovery_ai_consent = False
                     st.session_state.ai_consent = False
@@ -550,6 +646,11 @@ def main():
     for issue in st.session_state.analysis_issues:
         st.warning(issue)
     analysis = st.session_state.analysis
+    if analysis and current_digest != st.session_state.input_digest:
+        st.session_state.discovery_ai_consent = False
+        st.session_state.ai_consent = False
+        st.info("The selected inputs or profile have changed. Select **Analyze and discover** to update the results. Previous evidence and AI consent are not used for the new inputs.")
+        return
     if not analysis:
         st.info("Upload files or paste text, then select **Analyze and discover**.")
         st.write("**Discover:** evidence-backed relationship leads and optional interpretations.")
@@ -565,12 +666,15 @@ def main():
     with st.expander("Analysis diagnostics"):
         st.write(f"Zero-vocabulary passages excluded from topic associations: {analysis['diagnostics']['zero_vectors']}")
         st.write(f"Topic activation threshold: {analysis['diagnostics']['topic_threshold']:.3f}")
+        st.write(f"Topic pairs examined: {analysis['diagnostics']['evaluated_pairs']}; evidence-eligible pairs: {analysis['diagnostics']['eligible_pairs']}")
+        st.caption("*Expected overlap and lift assume independent topic activations. Normalized NMF topics are not independent. These columns explain the prior v4.3 screening behavior; they are **not** significance tests or proof of a relationship.")
+        st.dataframe(pd.DataFrame(analysis["diagnostics"]["pair_rows"]), hide_index=True, use_container_width=True)
     tab_discover, tab_explore, tab_ask = st.tabs(["Discover", "Explore", "Ask"])
     with tab_discover:
         st.subheader("Discovery leads")
         st.caption("Evidence is selected across the source. Computational leads are not semantic conclusions or verified contradictions.")
         if not analysis["findings"]:
-            st.info("No topic pairs exceeded the association and evidence thresholds. This is a valid result, not a processing failure. Explore still shows the underlying themes and source passages.")
+            st.info("No topic pairs had enough distinct supporting passages to form a useful lead. Explore still shows the underlying themes and source passages.")
         for idx, finding in enumerate(analysis["findings"], 1):
             with st.expander(f"{idx}. [{finding['kind']}] {finding['title']}", expanded=idx <= 3):
                 st.write(finding["summary"])
@@ -578,6 +682,12 @@ def main():
                     st.caption(finding["diagnostic"])
                 st.caption(f"Evidence from {finding['source_count']} source(s). {finding['caution']}")
                 evidence_view(analysis, finding["evidence"])
+                if st.checkbox("Show surrounding source context", key=f"context_{idx}"):
+                    for evidence_idx in finding["evidence"][:2]:
+                        nearby = neighboring_evidence(analysis, evidence_idx)
+                        if nearby:
+                            st.caption(f"Before and after evidence {passages[evidence_idx].pid} (context, not additional proof)")
+                            evidence_view(analysis, nearby)
         if ai_available():
             st.divider()
             st.subheader("Optional deeper interpretation")
@@ -594,7 +704,7 @@ def main():
                     st.error(f"Synthesis failed: {type(exc).__name__}: {exc}")
             for item in st.session_state.get("interpretations", []):
                 with st.expander("AI hypothesis: " + item["title"], expanded=True):
-                    st.write(item["interpretation"])
+                    st.text(item["interpretation"])
                     st.caption("Limitation: " + item["limitation"])
                     evidence_view(analysis, [analysis["pid_to_idx"][pid] for pid in item["evidence_ids"] if pid in analysis["pid_to_idx"]])
         else:
@@ -631,7 +741,7 @@ def main():
             else:
                 st.write("**Relevant source excerpts**")
                 for i, score in matches:
-                    with st.expander(f"Evidence {passages[i].pid} · {passages[i].source} · similarity {score:.2f}"):
+                    with st.expander(f"Evidence {passages[i].pid} 路 {passages[i].source} 路 similarity {score:.2f}"):
                         evidence_view(analysis, [i])
                 if ai_available():
                     st.warning("Optional AI interpretation sends the displayed excerpts and question to the configured external AI provider. Do not enable for confidential material unless authorized.")
