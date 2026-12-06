@@ -20,7 +20,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.5.8"
+APP_VERSION = "4.5.9"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -709,6 +709,156 @@ def discourse_leads(passages, topics, pairs, max_leads=2):
         })
     return results
 
+# Lightweight, conservative subject/predicate observations. This intentionally
+# handles only explicit English patterns, not arbitrary grammatical claims.
+# All observations retain verbatim sentence evidence and possible attribution flags.
+PREDICATE_PATTERN = re.compile(
+    r"(?<![\w-])(?P<subject>[A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})"
+    r"\s+(?P<verb>is|are|was|were|becomes?|seems?|remains?|must|may|might|can|could|should|will|would|cannot|can't|does|do|did)"
+    r"\s+(?P<tail>(?:not|never|no longer|n't)\s+)?(?P<predicate>[A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,5})",
+    re.I,
+)
+PREDICATE_BAD_SUBJECTS = set(ENGLISH_STOP_WORDS) | {
+    "i", "you", "he", "she", "it", "we", "they", "this", "that", "these", "those",
+    "there", "here", "which", "who", "when", "where", "because", "however", "although",
+    "perhaps", "then", "yet", "also", "and", "but", "or", "if", "the", "a", "an",
+}
+PREDICATE_NOISE = PREDICATE_BAD_SUBJECTS | {"very", "quite", "really", "just", "always", "often"}
+PREDICATE_MODAL = {"must", "may", "might", "can", "could", "should", "will", "would"}
+PREDICATE_NEGATION = re.compile(r"^(?:not|never|no longer|n't)\b", re.I)
+
+
+def _subject_key(text):
+    words = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z'-]*", text)]
+    while words and words[0] in {"the", "a", "an", "our", "their", "its"}:
+        words.pop(0)
+    if not words or words[-1] in PREDICATE_BAD_SUBJECTS or len(words[-1]) < 3:
+        return ""
+    # Do not guess coreference, names, or unmarked synonyms.
+    return " ".join(words)
+
+
+def _predicate_key(text):
+    words = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z'-]*", text)]
+    while words and words[0] in PREDICATE_NOISE:
+        words.pop(0)
+    return " ".join(words[:3])
+
+
+def _predicate_observations(sentence):
+    results = []
+    # Limiting extraction to sentence/semicolon starts avoids many accidental
+    # noun-phrase grabs from the middle of an unrelated clause.
+    for clause in re.split(r"\s*;\s*", sentence):
+        clause = clause.strip().lstrip('\"“‘').strip()
+        if not clause or len(clause) > 550:
+            continue
+        match = PREDICATE_PATTERN.search(clause)
+        if not match or match.start() > 45:
+            continue
+        subject = _subject_key(match.group('subject'))
+        if not subject:
+            continue
+        verb = match.group('verb').lower()
+        predicate = _predicate_key(match.group('predicate'))
+        if not predicate or predicate.split()[0] in PREDICATE_NOISE:
+            continue
+        # Compare only compatible predicate heads. We do not infer that
+        # dissimilar attributes are antonyms, or that differing verbs conflict.
+        head = predicate.split()[0]
+        if len(head) < 3:
+            continue
+        negation = bool(match.group('tail')) or verb in {"cannot", "can't"}
+        modality = ("obligation" if verb in {"must", "should"} else
+                    "possibility" if verb in {"may", "might", "can", "could"} else
+                    "prediction" if verb in {"will", "would"} else "statement")
+        # A quoted statement might belong to another speaker, not the narrator.
+        attribution = ('\"' in sentence or '“' in sentence or '”' in sentence or
+                       bool(re.search(r"\b(?:said|replied|asked|claimed|according to)\b", sentence, re.I)))
+        results.append({"subject": subject, "predicate": predicate,
+                        "head": head, "negated": negation,
+                        "modality": modality, "sentence": clean_text(sentence),
+                        "attribution": attribution})
+    return results
+
+
+def predicate_divergence_leads(passages, max_leads=2):
+    """Compare explicit differing assertions about an identical subject/predicate.
+
+    Returns *observations*, never verified contradictions. Excludes attributed
+    statements from automated promotion; these remain an acknowledged blind spot.
+    """
+    groups = defaultdict(list)
+    checked = 0
+    for i, passage in enumerate(passages):
+        if evidence_completeness(passage.text) < .55:
+            continue
+        for sentence in _sentences(passage.text):
+            for item in _predicate_observations(sentence):
+                checked += 1
+                if item["attribution"]:
+                    continue
+                groups[(item["subject"], item["head"])].append((i, item))
+    candidates = []
+    for (subject, head), observations in groups.items():
+        if len(observations) < 2:
+            continue
+        for a in range(len(observations)):
+            i, left = observations[a]
+            for j, right in observations[a+1:]:
+                if i == j or left["sentence"] == right["sentence"]:
+                    continue
+                x, y = passages[i], passages[j]
+                if x.source == y.source and abs(x.ordinal-y.ordinal) < 3:
+                    continue
+                # Matching only a broad predicate head can still mislead.
+                # Require the same phrase head plus compatible short predicate text.
+                lp, rp = left["predicate"].split(), right["predicate"].split()
+                if len(lp) > 1 and len(rp) > 1 and lp[:2] != rp[:2]:
+                    continue
+                difference = ("different negation" if left["negated"] != right["negated"] else
+                              "different modality" if left["modality"] != right["modality"] else "")
+                if not difference:
+                    continue
+                if left["modality"] == "statement" and right["modality"] == "statement" and difference != "different negation":
+                    continue
+                quality = (evidence_completeness(x.text) + evidence_completeness(y.text) +
+                           (0.3 if difference == "different negation" else 0) -
+                           .2 * (bool(_ocr_risk(x.text)) + bool(_ocr_risk(y.text))))
+                candidates.append((quality, subject, head, difference, i, j, left, right))
+    candidates.sort(key=lambda t: (-t[0], t[1], t[2], t[4], t[5]))
+    results, used = [], set()
+    for score, subject, head, difference, i, j, left, right in candidates:
+        if len(results) >= max_leads:
+            break
+        key = (subject, head)
+        if key in used:
+            continue
+        used.add(key)
+        results.append({
+            "kind": "Predicate comparison",
+            "title": f'Different assertions about "{subject}" ({head})',
+            "summary": (f'In two separated passages, the same explicitly named subject '
+                        f'"{subject}" appears with a matching predicate beginning "{head}" '
+                        f'but {difference}. Compare the sentences and their surrounding context; '
+                        'different circumstances or implicit speakers can explain the difference.'),
+            "evidence": [i, j], "source_count": len({passages[i].source, passages[j].source}),
+            "strength": score, "diagnostic": (f'Pattern-based predicate comparison; {checked} '
+                        'explicit observations scanned. No coreference, grammatical parsing, '
+                        'or semantic contradiction verification.'),
+            "caution": ('This is a difference in explicit wording, not proof of a contradiction, '
+                        'a change in facts, or authorial disagreement. Quoted or attributed '
+                        'statements are excluded from automatic promotion.'),
+            "predicate_details": [
+                {"pid": passages[k].pid, "subject": obs["subject"],
+                 "predicate": obs["predicate"], "modality": obs["modality"],
+                 "negated": obs["negated"], "sentence": obs["sentence"]}
+                for k, obs in [(i, left), (j, right)]],
+        })
+    return results, {"observations": checked, "candidate_pairs": len(candidates),
+                     "promoted": len(results)}
+
+
 def _evidence_bridge(passages, selected, left, right):
     """An observable recurring word in distinct selected passages, if any.
 
@@ -816,7 +966,10 @@ def build_analysis(passages, profile):
     # Discourse observations are promoted only with multiple separated examples.
     # Preserve the existing topic and framing leads as independent baselines.
     discourse = discourse_leads(passages, topics, pairs, max_leads=2)
-    findings = discourse + cross_context_leads(passages, X, vec, max_leads=1)
+    predicates, predicate_stats = predicate_divergence_leads(passages, max_leads=2)
+    # Keep predicate observations distinct from NMF and discourse evidence.
+    # Reserve room for the established baseline rather than forcing new leads.
+    findings = predicates + discourse[:1] + cross_context_leads(passages, X, vec, max_leads=1)
     used_topics = Counter()
     for pair in candidates:
         if len(findings) >= 5:
@@ -903,7 +1056,7 @@ def build_analysis(passages, profile):
                             "topic_threshold": threshold,
                             "evaluated_pairs": len(pairs),
                             "eligible_pairs": len(candidates),
-                            "pair_rows": pair_rows}}
+                            "pair_rows": pair_rows, "predicate": predicate_stats}}
 
 
 def evidence_view(analysis, ids, show_heading=True):
@@ -1223,7 +1376,7 @@ def synthesis_package(analysis):
     not automatically counterevidence or substantive discoveries.
     """
     leads = [f for f in analysis["findings"]
-             if f["kind"] in ("Evidence connection", "Different framing", "Discourse cue")][:5]
+             if f["kind"] in ("Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
     mode = "connections" if leads else "themes"
     if not leads:
         for t, topic in enumerate(analysis["topics"]):
@@ -1625,12 +1778,16 @@ def export_report(analysis):
             "", f"Version: {APP_VERSION}; zero-vocabulary passages: {analysis['diagnostics']['zero_vectors']}",
             "", "Findings are exploratory leads, not verified conclusions. Optional AI interpretations are separate and require explicit consent.",
             "Statistical overlap measures are descriptive; normalized NMF topics are not independent, and lift must not be interpreted as relationship significance.",
-            "Cross-context framing and sentence-local discourse leads are lexical observations, not verified argument structure, causality, or contradiction.",
+            "Predicate comparisons, cross-context framing, and sentence-local discourse cues are pattern observations, not proven contradictions, causality, or authorial opinions.",
             "Excerpts have conservative OCR/whitespace normalization; source locations may span adjacent input records when sentences were joined.", ""]
     for idx, finding in enumerate(analysis["findings"], 1):
         rows += [f"## {idx}. {finding['title']} ({finding['kind']})", "", finding["summary"],
                  "", finding.get("diagnostic", ""),
                  "", f"Caution: {finding['caution']}", ""]
+        if finding.get("predicate_details"):
+            for detail in finding["predicate_details"]:
+                rows += [f"Predicate in evidence [{detail['pid']}]: subject={detail['subject']}; predicate={detail['predicate']}; modality={detail['modality']}; negated={detail['negated']}",
+                         "Observed sentence: " + detail["sentence"], ""]
         if finding.get("discourse_details"):
             for detail in finding["discourse_details"]:
                 notes = []
@@ -1766,6 +1923,8 @@ def main():
         st.write(f"Topic pairs examined: {analysis['diagnostics']['evaluated_pairs']}; evidence-eligible pairs: {analysis['diagnostics']['eligible_pairs']}")
         st.write(f"Cross-context framing leads: {sum(f['kind'] == 'Different framing' for f in analysis['findings'])}")
         st.write(f"Discourse-cue leads: {sum(f['kind'] == 'Discourse cue' for f in analysis['findings'])}")
+        predicate_stats = analysis["diagnostics"].get("predicate", {})
+        st.write(f"Predicate observations scanned: {predicate_stats.get('observations', 0)}; candidate comparisons: {predicate_stats.get('candidate_pairs', 0)}; promoted leads: {predicate_stats.get('promoted', 0)}")
         st.caption("*Expected overlap and lift assume independent topic activations. Normalized NMF topics are not independent. These columns explain the prior v4.3 screening behavior; they are **not** significance tests or proof of a relationship.")
         st.dataframe(pd.DataFrame(analysis["diagnostics"]["pair_rows"]), hide_index=True, use_container_width=True)
     tab_discover, tab_explore, tab_ask = st.tabs(["Discover", "Explore", "Ask"])
@@ -1835,6 +1994,11 @@ def main():
                 if finding.get("diagnostic"):
                     st.caption(finding["diagnostic"])
                 st.caption(f"Evidence from {finding['source_count']} source(s). {finding['caution']}")
+                for detail in finding.get("predicate_details", []):
+                    st.caption(f"Observed assertion in evidence [{detail['pid']}]: "
+                               f"{detail['modality']}; "
+                               f"{'negated' if detail['negated'] else 'not negated'}")
+                    st.text(detail["sentence"])
                 evidence_view(analysis, finding["evidence"])
                 if st.checkbox("Show surrounding source context", key=f"context_{idx}"):
                     for evidence_idx in finding["evidence"][:2]:
