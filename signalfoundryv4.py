@@ -22,10 +22,10 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.8.0"
+APP_VERSION = "4.8.1"
 MAX_FILE_BYTES = 15 * 1024 * 1024
-MAX_TOTAL_CHARS = 1_000_000
-MAX_PASSAGES = 2200
+MAX_TOTAL_CHARS = 2_000_000
+MAX_PASSAGES = 3200
 PROFILES = {
     "General Discovery": "Explore recurring and unusual themes, relationships, disagreements and evidence gaps without assuming a domain.",
     "Research & Academic": "Emphasize competing claims, methodological limitations, assumptions, and research gaps.",
@@ -256,11 +256,37 @@ def diverse_evidence(indices, X, passages, limit=4):
     return selected
 
 
+# Known Project Gutenberg license wrappers are not part of the author's text.
+# Remove them ONLY when their explicit delimiters are present; otherwise retain
+# the complete input rather than guessing where the literary work begins/ends.
+_GUTENBERG_START = re.compile(
+    r"(?im)^\s*\*{3}\s*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK\b[^\n]*\*{3}\s*$")
+_GUTENBERG_END = re.compile(
+    r"(?im)^\s*\*{3}\s*END OF (?:THE|THIS) PROJECT GUTENBERG EBOOK\b[^\n]*\*{3}\s*$")
+
+
+def strip_gutenberg_wrapper(text):
+    """Return work body plus whether recognized administrative material was cut.
+
+    An opening marker without a closing marker is NOT grounds for discarding
+    the entire tail; this prevents falsely implying the source was complete.
+    """
+    starts = list(_GUTENBERG_START.finditer(text))
+    ends = list(_GUTENBERG_END.finditer(text))
+    start = starts[0].end() if starts else 0
+    stop = next((m.start() for m in ends if m.start() > start), None)
+    if start or stop is not None:
+        return text[start:stop].strip() if stop is not None else text[start:].strip(), True
+    return text, False
+
+
 def parse_file(filename, blob):
     """Yield (source location, text). No files are written to disk."""
     ext = Path(filename).suffix.lower()
     if ext in (".txt", ".md", ".vtt", ".srt"):
         raw = normalize_source_text(decode_bytes(blob))
+        if ext in (".txt", ".md"):
+            raw, _ = strip_gutenberg_wrapper(raw)
         if ext in (".vtt", ".srt"):
             raw = re.sub(r"(?m)^\s*(?:WEBVTT|\d+|\d\d:\d\d:\d\d[.,]\d+\s+-->.*)$", "", raw)
         for idx, para in enumerate(re.split(r"\n\s*\n", raw), 1):
@@ -824,6 +850,47 @@ def explicit_argument_leads(passages, max_leads=2):
                      'promoted':len(results)}
 
 
+# Generic jurisdiction and organization labels do not identify an issue.
+# These can legitimately co-occur in concerns and proposals with no remedy
+# connection (e.g. presidential elections versus executive powers).
+_ISSUE_GENERIC_TERMS = frozenset({
+    'united', 'states', 'kingdom', 'government', 'federal', 'national',
+    'president', 'agency', 'agencies', 'department', 'organization',
+    'people', 'officials', 'country', 'public', 'state', 'system',
+    'systems', 'policy', 'program', 'programs', 'matter', 'issues',
+    'question', 'questions', 'chapter', 'report', 'reports',
+})
+
+
+def _specific_issue_anchor(phrase, concern, proposal):
+    """A named issue must be local to both functions, not background context.
+
+    Literal shared bigrams remain necessary but are never sufficient. This is
+    a conservative filter: it intentionally misses implicit remedies.
+    """
+    words = phrase.split()
+    if len(words) < 2 or all(w in _ISSUE_GENERIC_TERMS for w in words):
+        return False
+    if any(w in {'united', 'states', 'president', 'government'} for w in words) and not any(
+            w not in _ISSUE_GENERIC_TERMS for w in words):
+        return False
+    negative = _PROBLEM_MARKERS.search(concern)
+    proposed = _PROPOSAL_MARKERS.search(proposal)
+    if not negative or not proposed:
+        return False
+    a, b = concern.lower(), proposal.lower()
+    # A repeated phrase distant from the actual concern/proposal is usually
+    # background attribution, rather than the focus of either statement.
+    ia, ib = a.find(phrase), b.find(phrase)
+    if ia < 0 or ib < 0:
+        return False
+    if min(abs(ia-negative.start()), abs(ia+len(phrase)-negative.start())) > 105:
+        return False
+    if min(abs(ib-proposed.start()), abs(ib+len(phrase)-proposed.start())) > 115:
+        return False
+    return True
+
+
 def claim_issue_leads(passages, max_leads=2):
     """Link a reported concern to a proposed response on a repeated *named issue*.
 
@@ -875,7 +942,8 @@ def claim_issue_leads(passages, max_leads=2):
                 p,q=passages[i],passages[j]
                 if p.source==q.source and abs(p.ordinal-q.ordinal)<2:
                     continue
-                shared=terms_a & terms_b
+                shared={phrase for phrase in terms_a & terms_b
+                        if _specific_issue_anchor(phrase, a['object'], b['object'])}
                 if not shared:
                     continue
                 # Long exact phrases and matching object vocabulary reduce
@@ -1325,6 +1393,25 @@ def _statement_relation(a, b):
     return '', 0
 
 
+def _explicit_state_transition(a, b, source_a, source_b, ordinal_a, ordinal_b):
+    """Detect literal later 'no longer' reversals of the *same* stated state.
+
+    Temporal wording is observed, not inferred from an apparent contradiction.
+    Distinct sources, different predicates, or different objects cannot establish
+    even this modest textual transition. No authorial truth is inferred.
+    """
+    if source_a != source_b or a['subject'] != b['subject']:
+        return False
+    if a['relation'] != b['relation'] or a['relation'] not in {'be','remain'}:
+        return False
+    if ordinal_a == ordinal_b or not a['words'] or a['words'] != b['words']:
+        return False
+    earlier, later = (a,b) if ordinal_a < ordinal_b else (b,a)
+    return bool(not earlier['negative'] and later['negative']
+                and re.search(r'\bno\s+longer\b', later['sentence'], re.I)
+                and not re.search(r'\bno\s+longer\b', earlier['sentence'], re.I))
+
+
 def statement_first_leads(passages, max_leads=4):
     """Evidence-led claim comparisons and recurring-subject observations.
 
@@ -1447,16 +1534,25 @@ def statement_first_leads(passages, max_leads=4):
                        'may describe different groups, not inconsistent results.')
             report_kind = 'Claim scope'
         elif kind == 'contrast':
-            title = (f'Differing reported effects: {subject}' if
-                     'opposing action verbs' in marker else
-                     f'Differing documented assertions: {subject}')
-            conditions = (' The passages also contain different time/condition '
-                          'markers, shown with the evidence.' if _claim_conditions_differ(a,b)
-                          else ' Scope or speaker differences may also matter.')
-            summary = (f'Separate passages describe "{subject}" with {marker}. '
-                       'Compare the actual asserted relations and objects; this '
-                       'is not proof of inconsistent facts.' + conditions)
-            report_kind = 'Statement comparison'
+            if _explicit_state_transition(a, b, passages[i].source, passages[j].source,
+                                          passages[i].ordinal, passages[j].ordinal):
+                title = f'Explicitly described state change: {subject}'
+                summary = (f'An earlier passage describes "{subject}" in a stated condition, '
+                           'and a later passage explicitly says "no longer" about that same '
+                           'condition. This is a textual change in the account, not an '
+                           'independently verified event or an inconsistency.')
+                report_kind = 'Temporal state change'
+            else:
+                title = (f'Differing reported effects: {subject}' if
+                         'opposing action verbs' in marker else
+                         f'Differing documented assertions: {subject}')
+                conditions = (' The passages also contain different time/condition '
+                              'markers, shown with the evidence.' if _claim_conditions_differ(a,b)
+                              else ' Scope or speaker differences may also matter.')
+                summary = (f'Separate passages describe "{subject}" with {marker}. '
+                           'Compare the actual asserted relations and objects; this '
+                           'is not proof of inconsistent facts.' + conditions)
+                report_kind = 'Statement comparison'
         else:
             title = f'Recurring claims about "{subject}"'
             summary = (f'Separate passages describe "{subject}" using different '
@@ -2585,7 +2681,7 @@ def synthesis_package(analysis):
     not automatically counterevidence or substantive discoveries.
     """
     leads = [f for f in analysis["findings"]
-             if f["kind"] in ("Cross-system evidence comparison", "Policy and evidence gap", "Argument structure", "Reported issue and proposal", "Statement comparison", "Claim context", "Claim scope", "Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
+             if f["kind"] in ("Cross-system evidence comparison", "Policy and evidence gap", "Argument structure", "Reported issue and proposal", "Statement comparison", "Temporal state change", "Claim context", "Claim scope", "Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
     mode = "connections" if leads else "themes"
     if not leads:
         for t, topic in enumerate(analysis["topics"]):
@@ -3193,7 +3289,7 @@ def main():
         st.caption(PROFILES[profile])
         files = st.file_uploader("Upload files", type=["txt", "md", "vtt", "srt", "pdf", "docx", "pptx", "csv", "xlsx", "json"], accept_multiple_files=True)
         pasted = st.text_area("Or paste text", height=140, placeholder="Paste documents, interview notes, transcripts, or other text...")
-        st.caption("Up to 15 MB per file, 1 million characters and 2,200 passages per analysis. Scanned PDFs require OCR before upload.")
+        st.caption(f"Up to 15 MB per file, {MAX_TOTAL_CHARS:,} characters and {MAX_PASSAGES:,} passages per analysis. Scanned PDFs require OCR before upload.")
         with st.expander("Optional AI interpretation"):
             provider = st.selectbox("AI provider", list(AI_PROVIDERS), key="ai_provider")
             model_override = st.text_input("Model (optional override)", value=_ai_model(provider),
