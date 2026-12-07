@@ -23,7 +23,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.8.2"
+APP_VERSION = "4.8.3"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 2_000_000
 MAX_PASSAGES = 3200
@@ -2711,9 +2711,15 @@ def test_ai_connection(user_key, provider, model_override=""):
 
 
 def _safe_ai_title(value):
-    # Titles enter an expander label and Markdown export; never allow model-
-    # generated links, images, or HTML to become active elements.
-    return re.sub(r"[<>\[\]!*`#]", "", _safe_ai_text(value, 150)).strip()
+    """Sanitize titles and avoid a cut-off word in reports/expander labels."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = re.sub(r"[<>\[\]!*`#]", "", clean_text(value)).strip()
+    if len(cleaned) <= 180:
+        return cleaned
+    # Never present a syntactically broken, mid-word title as an AI conclusion.
+    shortened = cleaned[:181].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return shortened + "…" if shortened else cleaned[:180] + "…"
 
 
 _QUOTE_CHAR_MAP = str.maketrans({
@@ -2960,6 +2966,19 @@ def _validated_synthesis(raw, package):
     return accepted
 
 
+def _audit_unattached_references(audit, cited_ids):
+    """Flag evidence-ID references in auditor explanations not sent for this insight.
+
+    Only unambiguous 'passage N' or '[N]' citation patterns are checked;
+    arbitrary numbers and source paragraph locations are not evidence IDs.
+    """
+    text = " ".join([audit.get("reason", "")] +
+                    [claim.get("reason", "") for claim in audit.get("claims", [])])
+    refs = {int(n) for n in re.findall(r"(?i)\b(?:passage|evidence)\s*(?:\[|#)?\s*(\d{1,7})\]?(?!\d)", text)}
+    refs.update(int(n) for n in re.findall(r"(?i)\[(\d{1,7})\]", text))
+    return sorted(refs - set(cited_ids))
+
+
 def _audit_synthesis(accepted, package, client, provider, model):
     """Second-pass semantic support audit of a bounded set of cited claims.
 
@@ -2993,6 +3012,13 @@ def _audit_synthesis(accepted, package, client, provider, model):
         "Distinguish source-author claims from independently established facts. "
         "Reasonable and explicitly labeled interpretations may be 'qualified', "
         "but a decisive premise absent from all cited passages is 'unsupported'. "
+        "Distinguish the candidate's ACTUAL affirmative assertions (title, interpretation, "
+        "significance) from statements mentioned only as alternatives, limitations, "
+        "negated claims, or warnings against overinterpretation. Never reject a candidate "
+        "for a claim it explicitly says is NOT established. An inference that is clearly "
+        "described as interpretive may be qualified without being treated as literal fact. "
+        "Every audited claim must be explicitly present as an assertion or a clearly "
+        "identified implication of the candidate, not your invented stronger paraphrase. "
         "Example of a generic unsupported leap: evidence says extremely fast movement "
         "looks stationary, while a separate excerpt only mentions a continuum of speeds; "
         "the conclusion that extremely slow movement ALSO looks stationary is unsupported. "
@@ -3002,7 +3028,12 @@ def _audit_synthesis(accepted, package, client, provider, model):
         "Return one JSON object with an 'audits' array. For EACH input index exactly "
         "one object with integer 'index', 'verdict' ('supported', 'qualified', "
         "or 'unsupported'), 'reason', and 'claims' (array of 1 to 5 objects "
-        "containing 'claim', 'verdict' and 'reason' for individual central assertions). "
+        "containing 'claim', 'verdict', 'reason', 'field' (title, interpretation, "
+        "or significance), 'assertion' (a SHORT VERBATIM substring of that field "
+        "supporting the audited claim), and 'evidence_ids' (integers referring "
+        "ONLY to the cited passages supplied in that case)). "
+        "Use an empty evidence_ids array when an unsupported assertion has NO "
+        "supporting passage. Do not cite IDs outside the current case. "
         "Keep each reason short (no more than 35 words), but assess every "
         "significant factual or relational premise. "
         "Use 'unsupported' whenever a central premise needs "
@@ -3047,6 +3078,7 @@ def _audit_synthesis(accepted, package, client, provider, model):
         if not isinstance(claims, list) or not 1 <= len(claims) <= 5:
             raise AIResponseError("Evidence audit did not assess individual central claims.")
         checked_claims = []
+        cited_ids = {int(ref["id"]) for ref in accepted[idx]["evidence"]}
         for claim in claims:
             if not isinstance(claim, dict):
                 raise AIResponseError("Evidence audit returned an invalid claim assessment.")
@@ -3054,30 +3086,92 @@ def _audit_synthesis(accepted, package, client, provider, model):
             claim_text = _safe_ai_text(claim.get("claim"), 230)
             if claim_verdict not in ("supported", "qualified", "unsupported") or not claim_text:
                 raise AIResponseError("Evidence audit returned an invalid claim verdict.")
+            # Provenance check is deterministic: audit explanations may only
+            # point to passages actually cited and transmitted with this insight.
+            # Legacy providers may omit the optional claim annotations; retain
+            # the audit verdict but label those claims as unverified annotations.
+            raw_ids = claim.get("evidence_ids")
+            if raw_ids is not None:
+                if not isinstance(raw_ids, list) or any(type(pid) is not int for pid in raw_ids):
+                    raise AIResponseError("Evidence audit included malformed claim citations.")
+                if not set(raw_ids).issubset(cited_ids):
+                    raise AIResponseError("Evidence audit cited passages not attached to the insight.")
+            field = str(claim.get("field", "")).strip().lower()
+            assertion = _safe_ai_text(claim.get("assertion"), 240)
+            origin_verified = (field in ("title", "interpretation", "significance")
+                               and bool(assertion)
+                               and _normalized_quote(assertion) in
+                               _normalized_quote(accepted[idx][field]))
             checked_claims.append({"claim": claim_text, "verdict": claim_verdict,
-                                   "reason": _safe_ai_text(claim.get("reason"), 1200)})
+                                   "reason": _safe_ai_text(claim.get("reason"), 1200),
+                                   "evidence_ids": raw_ids if raw_ids is not None else [],
+                                   "field": field if origin_verified else "",
+                                   "assertion": assertion if origin_verified else "",
+                                   "origin_verified": origin_verified})
         if any(c["verdict"] == "unsupported" for c in checked_claims):
             verdict = "unsupported"  # claim-level failures override an approving summary
         elif verdict == "supported" and any(c["verdict"] == "qualified" for c in checked_claims):
             verdict = "qualified"
-        by_idx[idx] = {"verdict": verdict, "reason": _safe_ai_text(row.get("reason"), 2000),
-                       "claims": checked_claims}
+        audit_record = {"verdict": verdict, "reason": _safe_ai_text(row.get("reason"), 2000),
+                        "claims": checked_claims}
+        audit_record["unattached_references"] = _audit_unattached_references(
+            audit_record, cited_ids)
+        by_idx[idx] = audit_record
     if len(by_idx) != len(accepted):
         raise AIResponseError("Evidence audit did not assess all candidates.")
     retained = []
     rejections = []
     for idx, item in enumerate(accepted):
         audit = by_idx[idx]
-        if audit["verdict"] == "unsupported":
+        if audit.get("unattached_references"):
+            missing = audit["unattached_references"]
             rejections.append({"title": item["title"],
+                               "interpretation": item["interpretation"],
                                "reason": audit["reason"][:350],
-                               "unsupported_claims": [c["claim"] for c in audit["claims"]
-                                                      if c["verdict"] == "unsupported"][:3]})
+                               "unsupported_claims": [],
+                               "audit_claims": audit["claims"],
+                               "evidence": item["evidence"],
+                               "evidence_context": [
+                                   {"id": ref["id"], "source": excerpts[ref["id"]]["source"],
+                                    "location": excerpts[ref["id"]]["location"],
+                                    "text": excerpts[ref["id"]]["text"]}
+                                   for ref in item["evidence"]],
+                               "review_required": True,
+                               "review_reason": "Audit explanation references unattached evidence IDs: " +
+                                                ", ".join(str(pid) for pid in missing) +
+                                                ". Insight withheld pending review."})
+            continue
+        if audit["verdict"] == "unsupported":
+            unsupported = [c for c in audit["claims"] if c["verdict"] == "unsupported"]
+            # A dubious rejection stays unaccepted, but is identified for human
+            # review instead of being presented as a well-grounded failure.
+            unverified_origins = [c for c in unsupported if not c["origin_verified"]]
+            rejections.append({"title": item["title"],
+                               "interpretation": item["interpretation"],
+                               "reason": audit["reason"][:350],
+                               "unsupported_claims": [c["claim"] for c in unsupported][:3],
+                               "audit_claims": audit["claims"],
+                               "evidence": item["evidence"],
+                               "evidence_context": [
+                                   {"id": ref["id"], "source": excerpts[ref["id"]]["source"],
+                                    "location": excerpts[ref["id"]]["location"],
+                                    "text": excerpts[ref["id"]]["text"]}
+                                   for ref in item["evidence"]],
+                               "review_required": bool(unverified_origins),
+                               "review_reason": ("The auditor did not identify a verbatim "
+                                                 "candidate assertion for every unsupported claim. "
+                                                 "This rejection needs manual review."
+                                                 if unverified_origins else "")})
             continue
         result = dict(item)
         result["audit_verdict"] = audit["verdict"]
         result["audit_reason"] = audit["reason"] or "Model audit found no decisive unsupported premise."
         result["audit_claims"] = audit["claims"]
+        result["evidence_context"] = [
+            {"id": ref["id"], "source": excerpts[ref["id"]]["source"],
+             "location": excerpts[ref["id"]]["location"],
+             "text": excerpts[ref["id"]]["text"]}
+            for ref in item["evidence"]]
         retained.append(result)
     return retained, rejections
 
@@ -3090,7 +3184,8 @@ def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_
     """
     package = package if package is not None else synthesis_package(analysis)
     ai_diag = {"proposed": 0, "quote_validated": 0, "audit_accepted": 0,
-               "audit_rejected": 0, "rejections": [], "retry_count": 0,
+               "audit_rejected": 0, "audit_review_required": 0,
+               "rejections": [], "retry_count": 0,
                "status": "not run"}
     analysis["synthesis_diagnostics"] = ai_diag
     if not package["leads"]:
@@ -3167,6 +3262,7 @@ def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_
                     raise
                 ai_diag['audit_accepted'] = len(retained)
                 ai_diag['audit_rejected'] = len(validated)-len(retained)
+                ai_diag['audit_review_required'] = sum(bool(x.get('review_required')) for x in rejected)
                 ai_diag['rejections'] = rejected
                 ai_diag['status'] = 'completed'
                 return retained
@@ -3243,12 +3339,24 @@ def interpreted_report(analysis, interpretations):
         extra += ['AI pipeline diagnostics (counts, not quality scores): ' +
                   str({k: v for k, v in audit_diag.items() if k != 'rejections'}), '']
         if audit_diag.get('rejections'):
-            extra += ['## Rejected AI candidates (not accepted insights)', '',
-                      'Rejections are model audit judgments, not independently verified errors.', '']
+            extra += ['## AI candidates not accepted (audit or review required)', '',
+                      'These candidates were not accepted. Some require human review because the audit itself has citation or claim-attribution problems.', '']
             for rejected in audit_diag['rejections']:
-                extra += ['Rejected: ' + rejected['title'],
+                extra += ['Not accepted: ' + rejected['title'],
                           'Audit reason: ' + (rejected['reason'] or 'Central claim not supported.'),
-                          'Unsupported claims: ' + ' | '.join(rejected['unsupported_claims']), '']
+                          'Unsupported claims: ' + ' | '.join(rejected['unsupported_claims']),
+                          'Review status: ' + ('Needs manual review' if rejected.get('review_required')
+                                               else 'Rejected by model audit'),
+                          'Candidate interpretation: ' + rejected.get('interpretation', ''), '']
+                if rejected.get('review_reason'):
+                    extra += ['Review note: ' + rejected['review_reason'], '']
+                for claim in rejected.get('audit_claims', []):
+                    extra += ['- Audit claim (' + claim['verdict'] + '): ' + claim['claim'] +
+                              ' | Origin: ' + (claim.get('field') or 'not verified') +
+                              ' | Cited IDs: ' + str(claim.get('evidence_ids', []))]
+                for context in rejected.get('evidence_context', []):
+                    extra += [f"Cited passage [{context['id']}]: {context['source']} · {context['location']}",
+                              '', '````text', context['text'], '````', '']
     for item in interpretations:
         extra += ["## " + item["title"], "", item["interpretation"], "",
                   "Significance: " + item["significance"], "",
@@ -3258,10 +3366,18 @@ def interpreted_report(analysis, interpretations):
                   item.get("audit_verdict", "not evaluated") + ". " + item.get("audit_reason", ""), ""]
         for claim in item.get("audit_claims", []):
             extra += ["- Claim check (" + claim["verdict"] + "): " + claim["claim"] +
-                      (". " + claim["reason"] if claim["reason"] else "")]
+                      (". " + claim["reason"] if claim["reason"] else "") +
+                      " | Candidate origin: " + (claim.get("field") or "not verified") +
+                      " | Evidence IDs: " + str(claim.get("evidence_ids", []))]
+        context_by_id = {ref['id']: ref for ref in item.get('evidence_context', [])}
         for citation in item["evidence"]:
             extra += [f"Evidence [{citation['id']}]:", "", "````text",
                       citation["quote"], "````", ""]
+            context = context_by_id.get(citation['id'])
+            if context:
+                extra += [f"Transmitted source context [{citation['id']}]: " +
+                          context['source'] + ' · ' + context['location'],
+                          '', '````text', context['text'], '````', '']
     return "\n".join(extra) + "\n---\n\n" + text
 
 
@@ -3594,13 +3710,19 @@ def main():
                                      if k != 'rejections'}
                     st.caption('AI synthesis checks: ' + str(count_summary))
                     if audit_diag.get('rejections'):
-                        with st.expander('Rejected AI candidates (audit reasons)'):
-                            st.caption('These candidates failed AI evidence auditing and are NOT endorsed findings.')
+                        with st.expander('AI candidates not accepted (audit/review reasons)'):
+                            st.caption('These candidates are not endorsed findings. An audit decision may itself need manual review.')
                             for rejected in audit_diag['rejections']:
-                                st.text('Rejected: ' + rejected['title'])
+                                st.text('Not accepted: ' + rejected['title'])
                                 st.text('Reason: ' + (rejected['reason'] or 'A central claim lacked support.'))
+                                if rejected.get('review_required'):
+                                    st.warning('Audit rejection needs manual review: the flagged claim was not traced to a verbatim affirmative candidate assertion.')
+                                st.text('Candidate interpretation: ' + rejected.get('interpretation', ''))
                                 for claim in rejected.get('unsupported_claims', []):
                                     st.text('Unsupported claim: ' + claim)
+                                for ref in rejected.get('evidence_context', []):
+                                    st.caption(f"Cited source [{ref['id']}]: {ref['source']} · {ref['location']}")
+                                    st.text(ref['text'])
                 for item in st.session_state.get("interpretations", []):
                     with st.expander("AI candidate insight: " + item["title"], expanded=True):
                         st.text(item["interpretation"])
@@ -3614,12 +3736,18 @@ def main():
                             for claim in item.get("audit_claims", []):
                                 st.text(claim["verdict"] + ": " + claim["claim"] +
                                         (". " + claim["reason"] if claim["reason"] else ""))
+                                st.caption('Candidate field: ' + (claim.get('field') or 'not verified') +
+                                           '; cited passage IDs: ' + str(claim.get('evidence_ids', [])))
                         st.caption("Quoted evidence (verified verbatim against transmitted excerpts; audit is not independent proof):")
                         for citation in item["evidence"]:
                             pid = citation["id"]
                             p = passages[analysis["pid_to_idx"][pid]]
                             st.caption(f"[{pid}] {p.source} · {p.location}")
                             st.text(citation["quote"])
+                        with st.expander('Full transmitted source passages for independent review'):
+                            for ref in item.get('evidence_context', []):
+                                st.caption(f"[{ref['id']}] {ref['source']} · {ref['location']}")
+                                st.text(ref['text'])
             else:
                 st.info("Not enough substantive evidence was available for synthesis. Explore and Ask remain available.")
         else:
