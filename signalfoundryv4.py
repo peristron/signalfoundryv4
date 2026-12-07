@@ -23,7 +23,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.8.3"
+APP_VERSION = "4.8.4"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 2_000_000
 MAX_PASSAGES = 3200
@@ -2979,6 +2979,51 @@ def _audit_unattached_references(audit, cited_ids):
     return sorted(refs - set(cited_ids))
 
 
+
+# Conservative ambiguity screen for directional claims, independent of model assent.
+# This is intentionally a REVIEW trigger, not a claim about the correct referent.
+# It looks for competing named referents together with a possessive/deictic
+# referent and a comparative claim. The screening list is deliberately narrow:
+# broad pronouns such as "it" would suppress much legitimate literary analysis.
+_COMPARATIVE_ORIENTATION = re.compile(
+    r"(?i)\b(?:superior|inferior|stronger|weaker|greater|lesser|better|worse|"
+    r"outweigh|outperform|more protective|more important|favou?r(?:s|ed|ing)?|"
+    r"prefer(?:s|red|ring)?|more effective)\b")
+_REFERENT_AMBIGUITY = re.compile(r"(?i)\b(?:our|their|former|latter|this state|that state)\b")
+_CONSTITUTION_ACTORS = re.compile(r"(?i)\b(?:state|federal|national|union|government)\b")
+
+
+def _comparison_referent_risk(item, excerpt_map):
+    """Flag rather than decide a comparative whose source referents are ambiguous.
+
+    A detected risk does not mean the claim is false. The evaluator must
+    inspect the full paragraph and identify *which* entity each pronoun and
+    comparative endpoint denotes before the candidate can be promoted.
+    """
+    candidate = " ".join(str(item.get(k, "")) for k in
+                         ("title", "interpretation", "significance"))
+    if not _COMPARATIVE_ORIENTATION.search(candidate):
+        return ""
+    contexts = [str(excerpt_map[ref["id"]]["text"]) for ref in item["evidence"]
+                if ref["id"] in excerpt_map]
+    if not contexts:
+        return ""
+    source = " ".join(contexts)
+    if not _REFERENT_AMBIGUITY.search(source):
+        return ""
+    # Require an explicit, potentially confusing comparison of political or
+    # institutional referents, not any incidental pronoun in ordinary prose.
+    candidate_political = bool(re.search(r"(?i)\b(?:state|federal|national)\b", candidate))
+    source_has_two_frames = (bool(re.search(r"(?i)\b(?:state|state's)\b", source))
+                             and bool(re.search(r"(?i)\b(?:federal|national|our constitution)\b", source)))
+    if candidate_political and source_has_two_frames:
+        return ("Directional comparison requires human referent review: cited text "
+                "contains potentially competing institutional referents and "
+                "context-dependent expressions such as 'our', 'their', or 'this State'. "
+                "Confirm both sides and the comparison direction in the original source.")
+    return ""
+
+
 def _audit_synthesis(accepted, package, client, provider, model):
     """Second-pass semantic support audit of a bounded set of cited claims.
 
@@ -3008,7 +3053,16 @@ def _audit_synthesis(accepted, package, client, provider, model):
         "Check whether the cited passages actually establish EACH assertion, rather than "
         "merely share vocabulary or contain a related phrase. "
         "A quotation's literal occurrence does NOT establish its interpretation. "
+        "For each COMPARISON, verify its direction and explicitly resolve the "
+        "two compared referents using only supplied context. Do not reverse "
+        "which entity is stronger, has more protections, or lacks a provision. "
+        "Words such as 'our', 'their', 'it', 'this State', 'former', or 'latter' "
+        "may depend on an antecedent; do not assume who they denote. "
+        "If a directional comparison depends on an unresolved antecedent, "
+        "the verdict must be 'unsupported' with an explicit explanation. "
         "Assess title implications separately from the body, especially asserted intent or causality. "
+        "Do not confuse a statement about the author's own proposal with a "
+        "statement about a compared earlier, state, or rival proposal. "
         "Distinguish source-author claims from independently established facts. "
         "Reasonable and explicitly labeled interpretations may be 'qualified', "
         "but a decisive premise absent from all cited passages is 'unsupported'. "
@@ -3123,6 +3177,22 @@ def _audit_synthesis(accepted, package, client, provider, model):
     rejections = []
     for idx, item in enumerate(accepted):
         audit = by_idx[idx]
+        referent_risk = _comparison_referent_risk(item, excerpts)
+        if referent_risk and audit["verdict"] != "unsupported":
+            rejections.append({"title": item["title"],
+                               "interpretation": item["interpretation"],
+                               "reason": audit["reason"][:350],
+                               "unsupported_claims": [],
+                               "audit_claims": audit["claims"],
+                               "evidence": item["evidence"],
+                               "evidence_context": [
+                                   {"id": ref["id"], "source": excerpts[ref["id"]]["source"],
+                                    "location": excerpts[ref["id"]]["location"],
+                                    "text": excerpts[ref["id"]]["text"]}
+                                   for ref in item["evidence"]],
+                               "review_required": True,
+                               "review_reason": referent_risk})
+            continue
         if audit.get("unattached_references"):
             missing = audit["unattached_references"]
             rejections.append({"title": item["title"],
@@ -3352,7 +3422,7 @@ def interpreted_report(analysis, interpretations):
                     extra += ['Review note: ' + rejected['review_reason'], '']
                 for claim in rejected.get('audit_claims', []):
                     extra += ['- Audit claim (' + claim['verdict'] + '): ' + claim['claim'] +
-                              ' | Origin: ' + (claim.get('field') or 'not verified') +
+                              ' | Origin: ' + (claim.get('field') or 'origin annotation unavailable') +
                               ' | Cited IDs: ' + str(claim.get('evidence_ids', []))]
                 for context in rejected.get('evidence_context', []):
                     extra += [f"Cited passage [{context['id']}]: {context['source']} · {context['location']}",
@@ -3716,7 +3786,7 @@ def main():
                                 st.text('Not accepted: ' + rejected['title'])
                                 st.text('Reason: ' + (rejected['reason'] or 'A central claim lacked support.'))
                                 if rejected.get('review_required'):
-                                    st.warning('Audit rejection needs manual review: the flagged claim was not traced to a verbatim affirmative candidate assertion.')
+                                    st.warning('Audit review required: ' + (rejected.get('review_reason') or 'The audit needs human verification.'))
                                 st.text('Candidate interpretation: ' + rejected.get('interpretation', ''))
                                 for claim in rejected.get('unsupported_claims', []):
                                     st.text('Unsupported claim: ' + claim)
@@ -3736,7 +3806,7 @@ def main():
                             for claim in item.get("audit_claims", []):
                                 st.text(claim["verdict"] + ": " + claim["claim"] +
                                         (". " + claim["reason"] if claim["reason"] else ""))
-                                st.caption('Candidate field: ' + (claim.get('field') or 'not verified') +
+                                st.caption('Candidate field: ' + (claim.get('field') or 'origin annotation unavailable') +
                                            '; cited passage IDs: ' + str(claim.get('evidence_ids', [])))
                         st.caption("Quoted evidence (verified verbatim against transmitted excerpts; audit is not independent proof):")
                         for citation in item["evidence"]:
