@@ -22,7 +22,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.7.2"
+APP_VERSION = "4.8.0"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 1_000_000
 MAX_PASSAGES = 2200
@@ -1351,6 +1351,7 @@ def statement_first_leads(passages, max_leads=4):
                 by_subject[obs['subject']].append((i, obs))
     comparisons, repeated = [], []
     checked = 0
+    rejected_no_overlap = rejected_no_difference = 0
     seen = set()
     for subject, observations in by_subject.items():
         if len(observations) < 2 or len(observations) > 60:
@@ -1393,6 +1394,13 @@ def statement_first_leads(passages, max_leads=4):
                 elif scope_comparison:
                     numbers = ', '.join(sorted(counts_a | counts_b))
                     comparisons.append((2.25, 'scope', subject, numbers, i, j, a, b))
+                if not diff and not scope_comparison:
+                    lexical_overlap = len(a['words'] & b['words']) / max(
+                        1, min(len(a['words']), len(b['words'])))
+                    if lexical_overlap < .44:
+                        rejected_no_overlap += 1
+                    else:
+                        rejected_no_difference += 1
                 # Recurring claims can add value even when they do not contradict.
                 # Require both an exact named subject AND a shared nontrivial
                 # object anchor. Do not confuse a reporting actor with a topic.
@@ -1469,7 +1477,11 @@ def statement_first_leads(passages, max_leads=4):
              'extraction_patterns':dict(pattern_counts),
              'subjects_with_multiple_assertions':sum(len(v)>=2 for v in by_subject.values()),
              'pairs_compared':checked,'contrasts_detected':len(comparisons),
-             'related_pairs':len(repeated),'promoted':len(results)}
+             'related_pairs':len(repeated),'promoted':len(results),
+             'singleton_claims':sum(len(v) for v in by_subject.values() if len(v)==1),
+             'rejected_no_overlap':rejected_no_overlap,
+             'rejected_no_difference':rejected_no_difference,
+             'qualified_not_promoted':max(0,len(comparisons)-len(results))}
     # Alias for stable legacy presentation and any downstream tooling.
     stats['statements_extracted']=extracted
     stats['attribution_excluded']=uncertain
@@ -1847,6 +1859,158 @@ def structured_evidence_leads(passages,max_leads=2):
                     'named_system_groups':len(groups),
                     'promoted':len(results)}
 
+# Additional, provenance-first computational layer. No inferred graph paths.
+# The ledger records ONLY patterns previously recognized by conservative
+# sentence/passage detectors; it does not invent a corpus-wide compliance rate.
+def evidence_observation_ledger(passages, max_rows=40):
+    """Return detector-identified source observations, never inferred facts.
+
+    Every row retains a source index and exact source excerpt. Occurrences are
+    counted, not extrapolated into an entity, activity, or population census.
+    """
+    rows = []
+    for item in _structure_system_contrasts(passages):
+        idx = item['i']
+        rows.append({
+            'type': 'Cross-system comparison', 'entity': item['entity'],
+            'activity': 'reported system activity', 'evidence': idx,
+            'pid': passages[idx].pid, 'source': passages[idx].source,
+            'location': passages[idx].location,
+            'description': (
+                f"{item['positive']['label']}: {item['positive']['cue']}; "
+                f"{item['negative']['label']}: {item['negative']['cue']} "
+                f"({item['negative']['kind']})."),
+            'quote': item['sentence'],
+        })
+    for item in _structure_gap_observations(passages):
+        idx = item['i']
+        rows.append({
+            'type': 'Documented control / evidence gap', 'entity': item['entity'],
+            'activity': ', '.join(item['shared']), 'evidence': idx,
+            'pid': passages[idx].pid, 'source': passages[idx].source,
+            'location': passages[idx].location,
+            'description': (f"Documented: {item['documented']}; "
+                            f"missing evidence: {item['missing']}"),
+            'quote': passages[idx].text,
+        })
+    # Do not imply duplicate observations constitute independent support.
+    dedup = {}
+    for row in rows:
+        key = (row['source'], row['pid'], row['type'], row['entity'].lower())
+        dedup.setdefault(key, row)
+    ordered = sorted(dedup.values(), key=lambda row: (
+        row['source'], row['pid'], row['type']))
+    return ordered[:max_rows], {
+        'detector_identified_records': len(ordered),
+        'distinct_entity_labels': len({v['entity'].casefold() for v in ordered}),
+        'record_limit_applied': len(ordered) > max_rows,
+        'scope': 'detector-identified observations only; not a corpus census',
+    }
+
+
+def investigative_evidence_questions(ledger, limit=2):
+    """Generate only resolvable questions anchored in explicit missing evidence.
+
+    Questions are NOT presented as findings. No missing-evidence observation is
+    automatically promoted into a claim of nonperformance.
+    """
+    result = []
+    for row in ledger:
+        if row['type'] != 'Documented control / evidence gap':
+            continue
+        anchor = row['activity']
+        if not anchor or len(anchor.split(',')) < 2:
+            continue
+        result.append({
+            'question': (f"For {row['entity']}, what operational records could "
+                         "verify the activity required by the documented control?"),
+            'resolving_evidence': (
+                f"Review the original records for evidence [{row['pid']}], where "
+                f"the source says: '{row['description'].split('missing evidence: ',1)[-1]}'. "
+                "Check whether those records exist and were provided to the reviewer."),
+            'evidence': [row['evidence']], 'source_pid': row['pid'],
+            'caution': ('The source reports missing evidence supplied to a reviewer; '
+                        'this question does not assert the activity never occurred.'),
+        })
+        if len(result) >= limit:
+            break
+    return result
+
+
+# Transcript observations are deliberately separate from claim extraction.
+# Require explicit turn markers, matching source-local segment and exact values.
+_TRANSCRIPT_TURN = re.compile(
+    r'(?<!\d)(?P<stamp>\d{2}\s+\d{2}\s+\d{2}\s+\d{2})\s+'
+    r'(?P<speaker>CDR|CMP|LMP|CC)\b')
+_TRANSCRIPT_SEGMENT = re.compile(r'\[SEGMENT\s+(\d+)\s*:', re.I)
+_TRANSCRIPT_NUMBER = re.compile(r'(?<![\w.])[+-]?\d+(?:\.\d+)?(?!\w)')
+
+
+def transcript_readback_observations(passages, max_rows=5):
+    """Detect bounded literal numeric readbacks, not conversational intentions.
+
+    The original transcript can omit turns. Never compare across explicitly
+    separated non-contiguous segments or sources; allow no more than one
+    intervening turn. This is an exploratory transcript-only module.
+    """
+    turns = []
+    current_segment = {}
+    for i, p in enumerate(passages):
+        matches = list(_TRANSCRIPT_TURN.finditer(p.text))
+        if not matches:
+            continue
+        segment_mark = _TRANSCRIPT_SEGMENT.search(p.text)
+        if segment_mark:
+            current_segment[p.source] = segment_mark.group(1)
+        segment = current_segment.get(p.source)
+        if segment is None:
+            continue
+        for n, m in enumerate(matches):
+            stop = matches[n+1].start() if n+1<len(matches) else len(p.text)
+            body = p.text[m.end():stop].strip()
+            numbers = {v.lstrip('+') for v in _TRANSCRIPT_NUMBER.findall(body)
+                       if '.' in v or len(v.lstrip('+-'))>=2}
+            if not body:
+                continue
+            turns.append({'i': i, 'source': p.source, 'segment': segment,
+                          'speaker':m.group('speaker'), 'stamp':m.group('stamp'),
+                          'body':body, 'numbers':numbers})
+    findings = []
+    for n, turn in enumerate(turns):
+        if not turn['numbers']:
+            continue
+        for prev in turns[max(0,n-2):n]:
+            if (prev['source'] != turn['source'] or
+                prev['segment'] != turn['segment'] or
+                prev['speaker'] == turn['speaker'] or
+                prev['i'] == turn['i']):
+                continue
+            shared = prev['numbers'] & turn['numbers']
+            if not shared or not re.search(r'\b(?:roger|copy|copied|okay|affirm|we\s+will|we\s*\x27ll|readback)\b', turn['body'],re.I):
+                continue
+            # Avoid one coincidental number: a shared decimal or two shared values.
+            if not any('.' in v for v in shared) and len(shared)<2:
+                continue
+            findings.append({
+                'type':'Literal numeric readback', 'source':turn['source'],
+                'segment':turn['segment'], 'evidence':[prev['i'],turn['i']],
+                'first_speaker':prev['speaker'], 'second_speaker':turn['speaker'],
+                'shared_values':sorted(shared),
+                'first_quote':prev['body'], 'second_quote':turn['body'],
+                'caution': ('Shared numbers and response wording are observable; '
+                            'this does not prove a formal readback protocol or '
+                            'that an operational action was completed.'),
+            })
+            break
+        if len(findings)>=max_rows:
+            break
+    # No evidence entry twice; this is a bounded pattern inventory.
+    unique = {}
+    for f in findings:
+        unique.setdefault(tuple(f['evidence']),f)
+    return list(unique.values())[:max_rows]
+
+
 def _evidence_bridge(passages, selected, left, right):
     """An observable recurring word in distinct selected passages, if any.
 
@@ -1959,6 +2123,9 @@ def build_analysis(passages, profile):
     arguments, argument_stats = explicit_argument_leads(passages, max_leads=2)
     issues, issue_stats = claim_issue_leads(passages, max_leads=2)
     structured, structured_stats = structured_evidence_leads(passages, max_leads=2)
+    ledger, ledger_stats = evidence_observation_ledger(passages)
+    investigation = investigative_evidence_questions(ledger)
+    transcript_patterns = transcript_readback_observations(passages)
     # Explicit proposition relationships before descriptive NMF co-occurrences.
     # Preserve the existing well-grounded contrast leads, while ensuring variety.
     findings = []
@@ -2062,7 +2229,8 @@ def build_analysis(passages, profile):
                           "Screening decision": pair.get("decision", "Not selected")})
     return {"passages": passages, "profile": profile, "topics": topics,
             "source_ord_to_index": {(p.source, p.ordinal): i for i, p in enumerate(passages)},
-            "findings": findings, "terms": common, "X": X, "vectorizer": vec,
+            "findings": findings, "evidence_ledger": ledger, "investigative_leads": investigation,
+            "transcript_patterns": transcript_patterns, "terms": common, "X": X, "vectorizer": vec,
             "sources": sources, "W": W, "pid_to_idx": {p.pid: i for i, p in enumerate(passages)},
             "diagnostics": {"zero_vectors": int((~valid).sum()),
                             "topic_threshold": threshold,
@@ -2070,7 +2238,9 @@ def build_analysis(passages, profile):
                             "eligible_pairs": len(candidates),
                             "pair_rows": pair_rows, "predicate": predicate_stats, "statements": statement_stats,
                             "argument": argument_stats, "issue": issue_stats,
-                            "structured": structured_stats}}
+                            "structured": structured_stats,
+                            "evidence_ledger": ledger_stats,
+                            "transcript_patterns": {"literal_readbacks": len(transcript_patterns)}}}
 
 
 def evidence_view(analysis, ids, show_heading=True):
@@ -2878,8 +3048,22 @@ def export_report(analysis):
             "Statement comparisons, predicate comparisons, and discourse cues are pattern observations, not proven contradictions, causality, or authorial opinions.",
             "Excerpts have conservative OCR/whitespace normalization; source locations may span adjacent input records when sentences were joined.",
             "Attribution-aware claim diagnostics: " + str(analysis["diagnostics"].get("statements", {})),
-            "Structured evidence diagnostics: " + str(analysis["diagnostics"].get("structured", {})), ""]
+            "Structured evidence diagnostics: " + str(analysis["diagnostics"].get("structured", {})),
+            "Claim comparison funnel: " + str({k:v for k,v in analysis["diagnostics"].get("statements", {}).items()
+                if k in ("singleton_claims", "pairs_compared", "rejected_no_overlap", "rejected_no_difference", "qualified_not_promoted")}),
+            "Evidence inventory diagnostics: " + str(analysis["diagnostics"].get("evidence_ledger", {})),
+            "Transcript pattern diagnostics: " + str(analysis["diagnostics"].get("transcript_patterns", {})),
+            "", "## Evidence-backed relationship observations", "",
+            "The following are explicitly sourced computational comparisons, not validated facts.", ""]
+    if not any(f['kind'] not in ('Evidence connection','Unusual language')
+               for f in analysis['findings']):
+        rows += ['No explicit relational findings qualified in this run.', '']
+    exploratory_heading_written = False
     for idx, finding in enumerate(analysis["findings"], 1):
+        if finding['kind'] in ('Evidence connection', 'Unusual language') and not exploratory_heading_written:
+            rows += ['', '## Exploratory lexical observations', '',
+                     'These associations and unusual passages are not validated semantic relationships.', '']
+            exploratory_heading_written = True
         rows += [f"## {idx}. {finding['title']} ({finding['kind']})", "", finding["summary"],
                  "", finding.get("diagnostic", ""),
                  "", f"Caution: {finding['caution']}", ""]
@@ -2928,6 +3112,45 @@ def export_report(analysis):
         for i in finding["evidence"]:
             p = analysis["passages"][i]
             rows += [f"Evidence [{p.pid}] {p.source}, {p.location}:", "", "````text", p.text, "````", ""]
+    # Separate low-confidence exploratory observations and questions from the
+    # established findings. The inventory is a census of detector matches ONLY.
+    rows += ["", "## Source-traceable evidence inventory", "",
+             "The counts below cover only detector-identified records in the retained passages. "
+             "They are not rates, corpus-wide entity statistics, or independent corroboration.", ""]
+    ledger = analysis.get('evidence_ledger', [])
+    if ledger:
+        entity_count = len({r['entity'].casefold() for r in ledger})
+        rows += [f"Displayed {len(ledger)} detector-identified source observations across "
+                 f"{entity_count} distinct entity label(s).", ""]
+        for row in ledger:
+            rows += [f"- [{row['pid']}] {row['type']}; entity={row['entity']}; "
+                     f"source={row['source']}; location={row['location']}",
+                     f"  - {row['description']}",
+                     "", "````text", row['quote'], "````", ""]
+        if analysis['diagnostics'].get('evidence_ledger', {}).get('record_limit_applied'):
+            rows += ['Inventory display was capped; more detector matches exist.', '']
+    else:
+        rows += ["No structured evidence records matched the conservative detectors.", ""]
+    patterns = analysis.get('transcript_patterns', [])
+    if patterns:
+        rows += ["", "## Exploratory transcript observations", "",
+                 "These are literal numeric response patterns, not established "
+                 "communications protocols. Non-contiguous segment boundaries are respected.", ""]
+        for obs in patterns:
+            pids = [analysis['passages'][i].pid for i in obs['evidence']]
+            rows += [f"- Evidence {pids}: {obs['first_speaker']} to "
+                     f"{obs['second_speaker']} within segment {obs['segment']}; "
+                     f"matching numeric values: {', '.join(obs['shared_values'])}",
+                     f"  - [{pids[0]}] {obs['first_quote']}",
+                     f"  - [{pids[1]}] {obs['second_quote']}",
+                     f"  - Caution: {obs['caution']}"]
+    leads = analysis.get('investigative_leads', [])
+    if leads:
+        rows += ["", "## Investigative questions (not findings)", ""]
+        for lead in leads[:2]:
+            rows += [f"- {lead['question']} (evidence [{lead['source_pid']}])",
+                     f"  - Resolving evidence: {lead['resolving_evidence']}",
+                     f"  - Caution: {lead['caution']}"]
     return "\n".join(rows)
 
 
@@ -3066,6 +3289,11 @@ def main():
         st.write("Explicit argument frames: " + str(analysis["diagnostics"].get("argument", {})))
         st.write("Issue/response comparisons: " + str(analysis["diagnostics"].get("issue", {})))
         st.write("Structured evidence comparisons: " + str(analysis["diagnostics"].get("structured", {})))
+        st.write("Claim comparison funnel: " + str({k:v for k,v in statement_stats.items()
+            if k in ('singleton_claims','pairs_compared','rejected_no_overlap',
+                     'rejected_no_difference','qualified_not_promoted')}))
+        st.write("Evidence inventory: " + str(analysis['diagnostics'].get('evidence_ledger', {})))
+        st.write("Literal transcript patterns: " + str(analysis['diagnostics'].get('transcript_patterns', {})))
         predicate_stats = analysis["diagnostics"].get("predicate", {})
         st.caption('Legacy predicate detector: not run (not part of promoted findings).')
         st.caption("*Expected overlap and lift assume independent topic activations. Normalized NMF topics are not independent. These columns explain the prior v4.3 screening behavior; they are **not** significance tests or proof of a relationship.")
@@ -3140,11 +3368,16 @@ def main():
         else:
             st.info("Deeper synthesis is optional. Select an AI provider and enter its API key in the sidebar, or configure an enabled deployer key. The computational analysis requires no key.")
         st.divider()
-        st.subheader("Computational discovery leads")
+        st.subheader("Evidence-backed computational observations")
         st.caption("Evidence-backed proposition comparisons and explicit argument structure are primary. Topic co-occurrence is secondary, not proof of an insight.")
         if not analysis["findings"]:
             st.info("No statements or topic connections qualified as leads. Explore still shows the underlying themes and source passages.")
+        exploratory_heading_written = False
         for idx, finding in enumerate(analysis["findings"], 1):
+            if finding['kind'] in ('Evidence connection', 'Unusual language') and not exploratory_heading_written:
+                st.subheader('Exploratory lexical observations')
+                st.caption('Topic associations and unusual vocabulary are not verified conceptual discoveries.')
+                exploratory_heading_written = True
             with st.expander(f"{idx}. [{finding['kind']}] {finding['title']}", expanded=idx <= 3):
                 st.write(finding["summary"])
                 if finding.get("diagnostic"):
@@ -3184,6 +3417,37 @@ def main():
                         if nearby:
                             st.caption(f"Before and after evidence {passages[evidence_idx].pid} (context, not additional proof)")
                             evidence_view(analysis, nearby)
+        # The inventory counts source-anchored detector matches; it does not
+        # extrapolate compliance or infer facts from unobserved entities.
+        st.divider()
+        st.subheader("Source-traceable evidence inventory")
+        ledger = analysis.get('evidence_ledger', [])
+        if ledger:
+            st.caption('Detector-identified instances only, not corpus-wide statistics or an implementation rate.')
+            entity_count = len({v['entity'].casefold() for v in ledger})
+            st.write(f"Displaying {len(ledger)} detector-identified observations across {entity_count} distinct entity label(s).")
+            for item in ledger:
+                with st.expander(f"[{item['pid']}] {item['entity']} · {item['type']}"):
+                    st.write(item['description'])
+                    st.caption(f"{item['source']} · {item['location']}")
+                    evidence_view(analysis, [item['evidence']])
+        else:
+            st.caption('No structured evidence observations met the conservative criteria.')
+        if analysis.get('transcript_patterns'):
+            st.subheader('Exploratory transcript patterns')
+            st.caption('Literal numeric readback pairs only; not evidence of a formal protocol.')
+            for item in analysis['transcript_patterns']:
+                st.write(f"{item['first_speaker']} → {item['second_speaker']}; "
+                         f"matching values: {', '.join(item['shared_values'])}")
+                st.caption(item['caution'])
+                evidence_view(analysis, item['evidence'])
+        if analysis.get('investigative_leads'):
+            st.subheader('Investigative questions · not findings')
+            for item in analysis['investigative_leads'][:2]:
+                st.write(item['question'])
+                st.caption('What could resolve it: ' + item['resolving_evidence'])
+                st.caption(item['caution'])
+                evidence_view(analysis, item['evidence'])
         st.download_button("Download discovery report (.md)", interpreted_report(analysis, st.session_state.get("interpretations", [])),
                            file_name="signalfoundry_v4_discoveries.md", mime="text/markdown")
     with tab_explore:
