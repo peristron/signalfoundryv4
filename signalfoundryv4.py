@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import csv
 import io
 import json
 import math
@@ -22,7 +23,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.8.1"
+APP_VERSION = "4.8.2"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 2_000_000
 MAX_PASSAGES = 3200
@@ -369,8 +370,13 @@ def parse_file(filename, blob):
 def make_passages(files, pasted):
     """Retain per-source corroboration, fair source coverage and visible truncation."""
     passages, issues = [], []
+    # Apply the same recognizable Gutenberg-wrapper cleanup to pasted and
+    # uploaded plain text, while retaining the unmodified original for digest.
+    cleaned_pasted, pasted_cleaned = strip_gutenberg_wrapper(pasted)
+    if pasted_cleaned:
+        issues.append('Pasted text: recognized Project Gutenberg administrative wrapper removed; source text preserved in the original input.')
     inputs = [("Pasted text", ((f"paragraph {i}", part) for i, part in
-                            enumerate(re.split(r"\n\s*\n", pasted), 1)), True)] if pasted.strip() else []
+                            enumerate(re.split(r"\n\s*\n", cleaned_pasted), 1)), True)] if cleaned_pasted.strip() else []
     name_counts = Counter()
     for file in files:
         if file.size > MAX_FILE_BYTES:
@@ -379,6 +385,11 @@ def make_passages(files, pasted):
         name_counts[file.name] += 1
         source = file.name if name_counts[file.name] == 1 else f"{file.name} ({name_counts[file.name]})"
         try:
+            if Path(file.name).suffix.lower() in ('.txt', '.md'):
+                raw = normalize_source_text(decode_bytes(file.getvalue()))
+                _, wrapper_removed = strip_gutenberg_wrapper(raw)
+                if wrapper_removed:
+                    issues.append(f'{source}: recognized Project Gutenberg administrative wrapper removed; original file unchanged.')
             inputs.append((source, parse_file(file.name, file.getvalue()),
                            Path(file.name).suffix.lower() in (".txt", ".md", ".pdf")))
         except Exception as exc:
@@ -862,7 +873,7 @@ _ISSUE_GENERIC_TERMS = frozenset({
 })
 
 
-def _specific_issue_anchor(phrase, concern, proposal):
+def _specific_issue_anchor(phrase, concern, proposal, *, concern_negated=False, proposal_relation=""):
     """A named issue must be local to both functions, not background context.
 
     Literal shared bigrams remain necessary but are never sufficient. This is
@@ -876,7 +887,10 @@ def _specific_issue_anchor(phrase, concern, proposal):
         return False
     negative = _PROBLEM_MARKERS.search(concern)
     proposed = _PROPOSAL_MARKERS.search(proposal)
-    if not negative or not proposed:
+    # Role verbs are removed from extracted objects: trust the detected role,
+    # but retain literal issue specificity and proximity checks below.
+    if not (negative or concern_negated) or not (
+            proposed or proposal_relation in {'suggest', 'recommend'}):
         return False
     a, b = concern.lower(), proposal.lower()
     # A repeated phrase distant from the actual concern/proposal is usually
@@ -884,9 +898,9 @@ def _specific_issue_anchor(phrase, concern, proposal):
     ia, ib = a.find(phrase), b.find(phrase)
     if ia < 0 or ib < 0:
         return False
-    if min(abs(ia-negative.start()), abs(ia+len(phrase)-negative.start())) > 105:
+    if negative and min(abs(ia-negative.start()), abs(ia+len(phrase)-negative.start())) > 105:
         return False
-    if min(abs(ib-proposed.start()), abs(ib+len(phrase)-proposed.start())) > 115:
+    if proposed and min(abs(ib-proposed.start()), abs(ib+len(phrase)-proposed.start())) > 115:
         return False
     return True
 
@@ -943,7 +957,9 @@ def claim_issue_leads(passages, max_leads=2):
                 if p.source==q.source and abs(p.ordinal-q.ordinal)<2:
                     continue
                 shared={phrase for phrase in terms_a & terms_b
-                        if _specific_issue_anchor(phrase, a['object'], b['object'])}
+                        if _specific_issue_anchor(phrase, a['object'], b['object'],
+                                                  concern_negated=a['negative'],
+                                                  proposal_relation=b['relation'])}
                 if not shared:
                     continue
                 # Long exact phrases and matching object vocabulary reduce
@@ -1412,7 +1428,7 @@ def _explicit_state_transition(a, b, source_a, source_b, ordinal_a, ordinal_b):
                 and not re.search(r'\bno\s+longer\b', earlier['sentence'], re.I))
 
 
-def statement_first_leads(passages, max_leads=4):
+def statement_first_leads(passages, max_leads=4, audit_rows=None):
     """Evidence-led claim comparisons and recurring-subject observations.
 
     No conclusion about truth, temporal changes, attribution agreement, or
@@ -1440,6 +1456,25 @@ def statement_first_leads(passages, max_leads=4):
     checked = 0
     rejected_no_overlap = rejected_no_difference = 0
     seen = set()
+    audit_rejected_count = 0
+    def record(category, subject, i, j, a, b, detail):
+        nonlocal audit_rejected_count
+        if audit_rows is None or len(audit_rows) >= 500:
+            return
+        # Reserve up to 100 entries for detected contrasts even if the input
+        # generates thousands of low-overlap rejection examples.
+        if category.startswith('rejected:'):
+            if audit_rejected_count >= 400:
+                return
+            audit_rejected_count += 1
+        audit_rows.append({
+            'category': category, 'subject': subject,
+            'source_a': passages[i].source, 'location_a': passages[i].location,
+            'pid_a': passages[i].pid, 'sentence_a': a['sentence'],
+            'source_b': passages[j].source, 'location_b': passages[j].location,
+            'pid_b': passages[j].pid, 'sentence_b': b['sentence'],
+            'detail': detail,
+        })
     for subject, observations in by_subject.items():
         if len(observations) < 2 or len(observations) > 60:
             continue
@@ -1486,8 +1521,12 @@ def statement_first_leads(passages, max_leads=4):
                         1, min(len(a['words']), len(b['words'])))
                     if lexical_overlap < .44:
                         rejected_no_overlap += 1
+                        record('rejected: low lexical overlap', subject, i, j, a, b,
+                               f'object overlap {lexical_overlap:.2f}')
                     else:
                         rejected_no_difference += 1
+                        record('rejected: no qualified difference', subject, i, j, a, b,
+                               f'object overlap {lexical_overlap:.2f}')
                 # Recurring claims can add value even when they do not contradict.
                 # Require both an exact named subject AND a shared nontrivial
                 # object anchor. Do not confuse a reporting actor with a topic.
@@ -1517,6 +1556,9 @@ def statement_first_leads(passages, max_leads=4):
         ordered = polarity[:2] + actions[:1]
     ordered += [v for v in comparisons + repeated if v not in ordered]
     results=[]
+    for score, kind, subject, marker, i, j, a, b in comparisons:
+        record('candidate: detected contrast (may be suppressed)', subject, i, j, a, b,
+               f'{kind}: {marker}; candidate score {score:.2f}')
     for score, kind, subject, marker, i, j, a, b in ordered:
         if kind == 'context':
             continue  # Unchanged/near-duplicate report wording is not a discovery.
@@ -1583,6 +1625,71 @@ def statement_first_leads(passages, max_leads=4):
     stats['attribution_excluded']=uncertain
     return results,stats
 
+
+
+# Conservative two-edge chain: exact named noun bridge, source-local ordering.
+# This is source-described ordering, NOT inferred causal truth or transitive proof.
+_CHAIN_VERB = re.compile(
+    r'(?i)\b(?P<subject>(?:one|a|an|the)\s+[A-Za-z]{3,18})\s+'
+    r'(?P<verb>produces?|creates?|becomes?|makes?)\s+'
+    r'(?P<object>(?:one|a|an|the)\s+[A-Za-z]{3,18})\b')
+_CHAIN_BAD_NOUNS = {'line of sight', 'square street'}
+
+
+def explicit_single_hop_chains(passages, max_leads=1):
+    """Find a literal A->B then B->C pattern; no implicit inference."""
+    events = []
+    for i, p in enumerate(passages):
+        for sentence in _sentences(p.text):
+            if len(sentence) > 350 or _ocr_risk(sentence):
+                continue
+            for match in _CHAIN_VERB.finditer(sentence):
+                before = sentence[max(0, match.start()-25):match.start()].lower()
+                if re.search(r'\b(?:not|never|no|without)\s*$', before):
+                    continue
+                subj = match.group('subject').split()[-1].casefold()
+                obj = match.group('object').split()[-1].casefold()
+                if subj == obj or any(t in sentence.lower() for t in _CHAIN_BAD_NOUNS):
+                    continue
+                if re.search(r'\b(?:not|never|cannot|does not|did not|will not)\b',
+                             sentence[max(0,match.start()-8):match.end()] ,re.I):
+                    continue
+                events.append({'i':i,'source':p.source,'ordinal':p.ordinal,
+                               'subject':subj,'object':obj,'sentence':sentence})
+    results = []
+    seen = set()
+    for aidx, a in enumerate(events):
+        for b in events[aidx+1:]:
+            if a['source'] != b['source'] or a['ordinal'] > b['ordinal']:
+                continue
+            if a['object'] != b['subject'] or a['subject'] == b['object']:
+                continue
+            if a['i'] == b['i']:
+                continue
+            # Directly adjacent related source material only; no multi-hop traversal.
+            if b['ordinal']-a['ordinal'] > 8:
+                continue
+            key=(a['source'],a['subject'],a['object'],b['object'])
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append({
+                'kind':'Explicit relation chain',
+                'title': ('Source-described sequence: ' + a['subject'] + ' -> ' +
+                          a['object'] + ' -> ' + b['object']),
+                'summary': ('The source contains two separate statements with an exact '
+                            'object-to-subject bridge. This is an observed two-step '
+                            'description, not proof that the first step causes the last.'),
+                'evidence':[a['i'],b['i']], 'source_count':1, 'strength':2.2,
+                'diagnostic':'Literal subject/object bridge; same source; ordered passages; no inferred intermediate steps.',
+                'caution':'The noun may have different senses or contextual meanings. Check both verbatim statements before relying on the sequence.',
+                'chain_details':[{'pid':passages[t['i']].pid,
+                                  'subject':t['subject'],'object':t['object'],
+                                  'sentence':t['sentence']} for t in (a,b)],
+            })
+            if len(results)>=max_leads:
+                return results, {'extracted_edges':len(events),'promoted':len(results)}
+    return results, {'extracted_edges':len(events),'promoted':len(results)}
 
 
 # Structured observation layer.  These source-local frames are observations of
@@ -1856,14 +1963,16 @@ def _structure_gap_observations(passages):
     return results
 
 
-def structured_evidence_leads(passages,max_leads=2):
+def structured_evidence_leads(passages,max_leads=2, system_events=None, gap_events=None):
     """Source-traceable cross-entity and within-entity evidence comparisons.
 
     A reported lack of verification is never upgraded to actual failure.
     Requires separate passages or explicitly opposed systems in one sentence.
     """
-    system_frames=_structure_system_contrasts(passages)
-    gap_frames=_structure_gap_observations(passages)
+    system_frames=(system_events if system_events is not None
+                   else _structure_system_contrasts(passages))
+    gap_frames=(gap_events if gap_events is not None
+                else _structure_gap_observations(passages))
     results=[]
     # Group matching system pairs across at least two distinct named subjects.
     groups=defaultdict(list)
@@ -1958,14 +2067,15 @@ def structured_evidence_leads(passages,max_leads=2):
 # Additional, provenance-first computational layer. No inferred graph paths.
 # The ledger records ONLY patterns previously recognized by conservative
 # sentence/passage detectors; it does not invent a corpus-wide compliance rate.
-def evidence_observation_ledger(passages, max_rows=40):
+def evidence_observation_ledger(passages, max_rows=40, system_events=None, gap_events=None):
     """Return detector-identified source observations, never inferred facts.
 
     Every row retains a source index and exact source excerpt. Occurrences are
     counted, not extrapolated into an entity, activity, or population census.
     """
     rows = []
-    for item in _structure_system_contrasts(passages):
+    for item in (system_events if system_events is not None
+                 else _structure_system_contrasts(passages)):
         idx = item['i']
         rows.append({
             'type': 'Cross-system comparison', 'entity': item['entity'],
@@ -1978,7 +2088,8 @@ def evidence_observation_ledger(passages, max_rows=40):
                 f"({item['negative']['kind']})."),
             'quote': item['sentence'],
         })
-    for item in _structure_gap_observations(passages):
+    for item in (gap_events if gap_events is not None
+                 else _structure_gap_observations(passages)):
         idx = item['i']
         rows.append({
             'type': 'Documented control / evidence gap', 'entity': item['entity'],
@@ -1987,6 +2098,7 @@ def evidence_observation_ledger(passages, max_rows=40):
             'location': passages[idx].location,
             'description': (f"Documented: {item['documented']}; "
                             f"missing evidence: {item['missing']}"),
+            'documented': item['documented'], 'missing': item['missing'],
             'quote': passages[idx].text,
         })
     # Do not imply duplicate observations constitute independent support.
@@ -2018,11 +2130,11 @@ def investigative_evidence_questions(ledger, limit=2):
         if not anchor or len(anchor.split(',')) < 2:
             continue
         result.append({
-            'question': (f"For {row['entity']}, what operational records could "
-                         "verify the activity required by the documented control?"),
+            'question': (f"For {row['entity']}, can the records for "
+                         f"{anchor.split(',')[0].strip()} demonstrate the documented activity?"),
             'resolving_evidence': (
                 f"Review the original records for evidence [{row['pid']}], where "
-                f"the source says: '{row['description'].split('missing evidence: ',1)[-1]}'. "
+                f"the source says: '{row.get('missing', '')}'. "
                 "Check whether those records exist and were provided to the reviewer."),
             'evidence': [row['evidence']], 'source_pid': row['pid'],
             'caution': ('The source reports missing evidence supplied to a reviewer; '
@@ -2215,17 +2327,24 @@ def build_analysis(passages, profile):
     # Preserve the existing topic and framing leads as independent baselines.
     # Older NMF/cue-only discourse scanner is retained for compatibility,
     # but not used to make proposition-level discovery conclusions.
-    statements, statement_stats = statement_first_leads(passages, max_leads=3)
+    candidate_audit = []
+    statements, statement_stats = statement_first_leads(passages, max_leads=3,
+                                                       audit_rows=candidate_audit)
     arguments, argument_stats = explicit_argument_leads(passages, max_leads=2)
     issues, issue_stats = claim_issue_leads(passages, max_leads=2)
-    structured, structured_stats = structured_evidence_leads(passages, max_leads=2)
-    ledger, ledger_stats = evidence_observation_ledger(passages)
+    system_events = _structure_system_contrasts(passages)
+    gap_events = _structure_gap_observations(passages)
+    structured, structured_stats = structured_evidence_leads(
+        passages, max_leads=2, system_events=system_events, gap_events=gap_events)
+    ledger, ledger_stats = evidence_observation_ledger(
+        passages, system_events=system_events, gap_events=gap_events)
+    chains, chain_stats = explicit_single_hop_chains(passages, max_leads=1)
     investigation = investigative_evidence_questions(ledger)
     transcript_patterns = transcript_readback_observations(passages)
     # Explicit proposition relationships before descriptive NMF co-occurrences.
     # Preserve the existing well-grounded contrast leads, while ensuring variety.
     findings = []
-    for category in (structured, arguments[:1], issues[:1], statements):
+    for category in (structured, arguments[:1], issues[:1], statements, chains):
         for lead in category:
             if len(findings) >= 5:
                 break
@@ -2326,6 +2445,7 @@ def build_analysis(passages, profile):
     return {"passages": passages, "profile": profile, "topics": topics,
             "source_ord_to_index": {(p.source, p.ordinal): i for i, p in enumerate(passages)},
             "findings": findings, "evidence_ledger": ledger, "investigative_leads": investigation,
+            "candidate_audit": candidate_audit,
             "transcript_patterns": transcript_patterns, "terms": common, "X": X, "vectorizer": vec,
             "sources": sources, "W": W, "pid_to_idx": {p.pid: i for i, p in enumerate(passages)},
             "diagnostics": {"zero_vectors": int((~valid).sum()),
@@ -2334,7 +2454,17 @@ def build_analysis(passages, profile):
                             "eligible_pairs": len(candidates),
                             "pair_rows": pair_rows, "predicate": predicate_stats, "statements": statement_stats,
                             "argument": argument_stats, "issue": issue_stats,
-                            "structured": structured_stats,
+                            "chains": chain_stats, "structured": structured_stats,
+                            "module_yield": {
+                                'statement_promoted': len(statements),
+                                'argument_promoted': len(arguments),
+                                'issue_promoted': len(issues),
+                                'structured_promoted': len(structured),
+                                'chain_promoted': len(chains),
+                                'ledger_rows_displayed': len(ledger),
+                                'investigative_questions': len(investigation),
+                                'transcript_patterns': len(transcript_patterns),
+                            },
                             "evidence_ledger": ledger_stats,
                             "transcript_patterns": {"literal_readbacks": len(transcript_patterns)}}}
 
@@ -2681,7 +2811,7 @@ def synthesis_package(analysis):
     not automatically counterevidence or substantive discoveries.
     """
     leads = [f for f in analysis["findings"]
-             if f["kind"] in ("Cross-system evidence comparison", "Policy and evidence gap", "Argument structure", "Reported issue and proposal", "Statement comparison", "Temporal state change", "Claim context", "Claim scope", "Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
+             if f["kind"] in ("Cross-system evidence comparison", "Policy and evidence gap", "Argument structure", "Reported issue and proposal", "Statement comparison", "Temporal state change", "Explicit relation chain", "Claim context", "Claim scope", "Evidence connection", "Different framing", "Discourse cue", "Predicate comparison")][:5]
     mode = "connections" if leads else "themes"
     if not leads:
         for t, topic in enumerate(analysis["topics"]):
@@ -3031,7 +3161,7 @@ def synthesize_ai(analysis, user_key="", package=None, provider="OpenAI", model_
                 # The initial quote check is lexical; assess the central claims
                 # separately with the same configured provider and cited passages.
                 try:
-                    retained = _audit_synthesis(validated, package, client, provider, model)
+                    retained, rejected = _audit_synthesis(validated, package, client, provider, model)
                 except AIResponseError:
                     ai_diag['status'] = 'audit response rejected or invalid'
                     raise
@@ -3135,6 +3265,24 @@ def interpreted_report(analysis, interpretations):
     return "\n".join(extra) + "\n---\n\n" + text
 
 
+def candidate_audit_csv(analysis):
+    """Download bounded comparison examples for human review, not AI judgment.
+
+    These are diagnostic *samples* of pairs encountered in subject-grouped
+    comparison. The file never claims to contain all rejected pairs.
+    """
+    output = io.StringIO(newline='')
+    columns = ['category', 'subject', 'source_a', 'location_a', 'pid_a',
+               'sentence_a', 'source_b', 'location_b', 'pid_b', 'sentence_b', 'detail']
+    writer = csv.DictWriter(output, fieldnames=columns, extrasaction='ignore')
+    writer.writeheader()
+    for row in analysis.get('candidate_audit', []):
+        # Spreadsheet formula injection guard for files opened in Excel.
+        writer.writerow({k: ("'"+str(row.get(k,'')) if str(row.get(k,'')).lstrip().startswith(('=','+','-','@'))
+                             else row.get(k,'')) for k in columns})
+    return output.getvalue()
+
+
 def export_report(analysis):
     rows = ["# Signal Foundry v4 · Discovery Report", "", f"Profile: {analysis['profile']}",
             f"Passages: {len(analysis['passages'])}; sources: {len(analysis['sources'])}",
@@ -3149,6 +3297,9 @@ def export_report(analysis):
                 if k in ("singleton_claims", "pairs_compared", "rejected_no_overlap", "rejected_no_difference", "qualified_not_promoted")}),
             "Evidence inventory diagnostics: " + str(analysis["diagnostics"].get("evidence_ledger", {})),
             "Transcript pattern diagnostics: " + str(analysis["diagnostics"].get("transcript_patterns", {})),
+            "Literal relation chain diagnostics: " + str(analysis["diagnostics"].get("chains", {})),
+            "Per-detector output: " + str(analysis["diagnostics"].get("module_yield", {})),
+            "Candidate audit export: up to 500 sampled pairs available from Analysis diagnostics in the application; counts are not exhaustive.",
             "", "## Evidence-backed relationship observations", "",
             "The following are explicitly sourced computational comparisons, not validated facts.", ""]
     if not any(f['kind'] not in ('Evidence connection','Unusual language')
@@ -3177,6 +3328,9 @@ def export_report(analysis):
                              'Documented/required wording: ' + detail['documented'],
                              'Missing-evidence wording: ' + detail['missing'],
                              'Shared object anchors: ' + detail['shared'], '']
+        for detail in finding.get("chain_details", []):
+            rows += [f"Source-described link [{detail['pid']}]: {detail['subject']} to {detail['object']}",
+                     f"Original sentence: {detail['sentence']}"]
         if finding.get("statement_details"):
             for detail in finding["statement_details"]:
                 rows += [f"Claim in evidence [{detail['pid']}]: subject={detail['subject']}; relation={detail['relation']}; object={detail['object']}; actor={detail.get('actor', 'unattributed')}; modality={detail['modality']}; negated={detail['negated']}; contextual qualifier={detail.get('context', {}).get('contextual_qualifier', detail.get('qualification', False))}",
@@ -3215,9 +3369,10 @@ def export_report(analysis):
              "They are not rates, corpus-wide entity statistics, or independent corroboration.", ""]
     ledger = analysis.get('evidence_ledger', [])
     if ledger:
-        entity_count = len({r['entity'].casefold() for r in ledger})
-        rows += [f"Displayed {len(ledger)} detector-identified source observations across "
-                 f"{entity_count} distinct entity label(s).", ""]
+        stats = analysis['diagnostics'].get('evidence_ledger', {})
+        entity_count = stats.get('distinct_entity_labels', 0)
+        rows += [f"Displayed {len(ledger)} of {stats.get('detector_identified_records',len(ledger))} detector-identified source observations across "
+                 f"{entity_count} distinct entity label(s) detected overall.", ""]
         for row in ledger:
             rows += [f"- [{row['pid']}] {row['type']}; entity={row['entity']}; "
                      f"source={row['source']}; location={row['location']}",
@@ -3384,6 +3539,12 @@ def main():
         st.write(f"Claim diagnostics: {statement_stats.get('claims_extracted', 0)} extracted claims; {statement_stats.get('attributed_claims', 0)} attributed observations; {statement_stats.get('subjects_with_multiple_assertions', 0)} recurring subjects; {statement_stats.get('pairs_compared', 0)} pairs checked; {statement_stats.get('contrasts_detected', 0)} contrasts; {statement_stats.get('related_pairs', 0)} context pairs; {statement_stats.get('promoted', 0)} promoted leads. Ambiguous speaker flags: {statement_stats.get('speaker_ambiguous', 0)}.")
         st.write("Explicit argument frames: " + str(analysis["diagnostics"].get("argument", {})))
         st.write("Issue/response comparisons: " + str(analysis["diagnostics"].get("issue", {})))
+        st.write("Literal relation chains: " + str(analysis["diagnostics"].get("chains", {})))
+        st.write("Per-detector output: " + str(analysis["diagnostics"].get("module_yield", {})))
+        st.caption("Candidate audit CSV contains up to 500 sampled/ordered examples of rejected or detected comparison pairs. This is not a complete account of rejected pairs.")
+        st.download_button("Download candidate comparison audit (.csv)",
+                           candidate_audit_csv(analysis),
+                           file_name="signalfoundry_candidate_audit.csv", mime="text/csv")
         st.write("Structured evidence comparisons: " + str(analysis["diagnostics"].get("structured", {})))
         st.write("Claim comparison funnel: " + str({k:v for k,v in statement_stats.items()
             if k in ('singleton_claims','pairs_compared','rejected_no_overlap',
@@ -3495,6 +3656,9 @@ def main():
                     st.text(detail['sentence'])
                     if detail.get('context', {}).get('nearby_context'):
                         st.caption('Nearby context: ' + ' | '.join(detail['context']['nearby_context']))
+                for detail in finding.get("chain_details", []):
+                    st.caption(f"Literal link in evidence [{detail['pid']}]: {detail['subject']} → {detail['object']}")
+                    st.text(detail['sentence'])
                 for detail in finding.get("argument_details", []):
                     st.caption(f"Conditional statement in evidence [{detail['pid']}]")
                     st.text('If: ' + detail['premise'])
@@ -3520,8 +3684,9 @@ def main():
         ledger = analysis.get('evidence_ledger', [])
         if ledger:
             st.caption('Detector-identified instances only, not corpus-wide statistics or an implementation rate.')
-            entity_count = len({v['entity'].casefold() for v in ledger})
-            st.write(f"Displaying {len(ledger)} detector-identified observations across {entity_count} distinct entity label(s).")
+            stats = analysis['diagnostics'].get('evidence_ledger', {})
+            entity_count = stats.get('distinct_entity_labels', 0)
+            st.write(f"Displaying {len(ledger)} of {stats.get('detector_identified_records',len(ledger))} detector-identified observations across {entity_count} distinct entity label(s) in the full detector output.")
             for item in ledger:
                 with st.expander(f"[{item['pid']}] {item['entity']} · {item['type']}"):
                     st.write(item['description'])
