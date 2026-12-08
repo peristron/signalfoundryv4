@@ -24,7 +24,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.14.0"
+APP_VERSION = "4.15.0"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 2_000_000
 MAX_PASSAGES = 3200
@@ -4420,6 +4420,7 @@ _V414_NONREFERENTIAL = frozenset({
     'these','those','there','here','something','anything','nothing','someone',
     'anyone','one','ones','thing','things','case','cases','result','results',
     'matter','matters','situation','situations','former','latter',
+    'whose','whom','who','which','whatever',
 })
 _V414_STOP_HEADLINES = re.compile(
     r'^(?:no such things?|such things?|the case|a case|the result|the matter)$',re.I)
@@ -4449,7 +4450,7 @@ def _v414_is_unresolved(participant):
         return False
     if name in _V414_NONREFERENTIAL or _V414_STOP_HEADLINES.fullmatch(name):
         return True
-    if words[0] in {'this','that','these','those','such'} and len(words)<=3:
+    if words[0] in {'this','that','these','those','such','whose','whom','who','which'} and len(words)<=3:
         return True
     if words[:3] == ['no','such','thing'] or words[:3] == ['no','such','things']:
         return True
@@ -4704,6 +4705,279 @@ def hybrid_aggregation_benchmark():
             'scope':'synthetic aggregation tests, not an independent benchmark'}
 
 
+
+# v4.15.0: comparison is NOT corroboration. Neither this method nor the
+# existing contextual-variation method changes strict proposition groups,
+# their evidence counts, the graph, or the independent retrieval engine.
+_V415_ANALOGY_MARKER = re.compile(
+    r'\b(?:akin\s+to|analog(?:ous|y)\s+to|in\s+the\s+same\s+way|'
+    r'just\s+as|similar\s+to|in\s+like\s+manner)\b', re.I)
+_V415_UNSAFE_COMPARISON_RISKS = {
+    'OCR-distorted participant','unresolved deictic/generic participant',
+    'negation requires local scope review','modal or conditional scope',
+}
+
+
+def _v415_common_ground(a, b):
+    """Only compare two separately grounded source statements of the same origin."""
+    if a['source'] != b['source'] or a['i'] == b['i'] and a['sentence'] != b['sentence']:
+        return False
+    if a.get('proposition',{}).get('speech_act','source_statement') != 'source_statement':
+        return False
+    if b.get('proposition',{}).get('speech_act','source_statement') != 'source_statement':
+        return False
+    if a.get('polarity','affirmative') != b.get('polarity','affirmative'):
+        return False
+    if a.get('modality','unqualified') != b.get('modality','unqualified'):
+        return False
+    if a.get('frame') != b.get('frame'):
+        return False
+    if _v414_invalid_for_display(a) or _v414_invalid_for_display(b):
+        return False
+    if any(flag in _V415_UNSAFE_COMPARISON_RISKS
+           for r in (a,b) for flag in r.get('proposition',{}).get('source_qualifiers',[])):
+        return False
+    return True
+
+
+def _v415_modifier_extension(a, b):
+    """Recognize a qualifier added around an otherwise intact phrase.
+
+    This intentionally does NOT call 'executive department' equivalent to
+    'legislative department', nor 'United States' equivalent to 'States'.
+    It only nominates related formulations for human review.
+    """
+    x = _v414_phrase_key(a).split()
+    y = _v414_phrase_key(b).split()
+    if not x or not y or x == y or abs(len(x)-len(y)) > 2:
+        return False
+    short,long = (x,y) if len(x)<len(y) else (y,x)
+    if not short or len(short)<2:
+        return False
+    for k in range(len(long)-len(short)+1):
+        if long[k:k+len(short)] == short:
+            return True
+    return False
+
+
+def _v415_compatible_formulation(a, b):
+    """Same grounded participant and predicate, different optional qualifiers.
+
+    Return a classification without promoting either record as support for
+    the other; this never changes the original strict grouping keys.
+    """
+    if not _v415_common_ground(a,b) or a['i']==b['i']:
+        return None
+    if a['category'] != b['category'] or a.get('voice') != b.get('voice'):
+        return None
+    if _v414_predicate_key(a) != _v414_predicate_key(b):
+        return None
+    if a.get('stance') != b.get('stance'):
+        return None
+    pa,qa=a['canonical'].participants
+    pb,qb=b['canonical'].participants
+    first_same = _v414_phrase_key(pa)==_v414_phrase_key(pb)
+    second_same = _v414_phrase_key(qa)==_v414_phrase_key(qb)
+    if first_same == second_same:  # either identical OR both different
+        return None
+    if first_same and qa.head==qb.head and _v415_modifier_extension(qa,qb):
+        return 'qualified complement formulation'
+    if second_same and pa.head==pb.head and _v415_modifier_extension(pa,pb):
+        return 'qualified participant formulation'
+    return None
+
+
+def _v415_explicit_analogy(a, b):
+    """Same sentence explicitly proposes a structural analogy, not identity."""
+    if not _v415_common_ground(a,b) or a['i']!=b['i']:
+        return False
+    if a['sentence'] != b['sentence']:
+        return False
+    if not _V415_ANALOGY_MARKER.search(a['sentence']):
+        return False
+    if a['category'] != b['category'] or a.get('voice') != b.get('voice'):
+        return False
+    predicate=_v414_predicate_key(a)
+    if predicate != _v414_predicate_key(b) or predicate in {'be','serve as','appositive as'}:
+        return False
+    x,y=a['canonical'].participants
+    u,v=b['canonical'].participants
+    if _v414_phrase_key(x)==_v414_phrase_key(u) or _v414_phrase_key(y)==_v414_phrase_key(v):
+        return False
+    # A source-proposed analogy may involve different entities. Its direction
+    # and exact words are retained, and it is never called a corroboration.
+    return True
+
+
+def _v415_conceptual_comparisons(records, passages, strict_findings, max_leads=3):
+    """Review-only parallel formulations and source-marked analogies.
+
+    Complexity is bounded: compare by indexed predicate and source, cap large
+    recurring buckets, and retain at most a few high-quality distinct leads.
+    No source text is rewritten and no inference is incorporated into the graph.
+    """
+    indexed=defaultdict(list)
+    in_passage=defaultdict(list)
+    for r in records:
+        if r.get('tier') not in {1,2} or _v414_invalid_for_display(r):
+            continue
+        if r.get('proposition',{}).get('speech_act','source_statement')!='source_statement':
+            continue
+        key=(r['source'],r['frame'],r['category'],r.get('voice'),
+             _v414_predicate_key(r))
+        indexed[key].append(r)
+        if _V415_ANALOGY_MARKER.search(r['sentence']):
+            in_passage[(r['i'],r['sentence'],r['category'],r.get('voice'),
+                        _v414_predicate_key(r))].append(r)
+    proposals=[]
+    checked=0
+    for _,bucket in sorted(indexed.items(),key=lambda e:str(e[0])):
+        # Index by complete participant phrase first: even frequent copular
+        # predicates remain searchable without quadratic corpus-wide work.
+        by_phrase=defaultdict(list)
+        for r in bucket:
+            p,q=r['canonical'].participants
+            by_phrase[('left',_v414_phrase_key(p))].append(r)
+            by_phrase[('right',_v414_phrase_key(q))].append(r)
+        seen_local=set()
+        for members in by_phrase.values():
+            if len(members)>48:
+                continue
+            for z,a in enumerate(members):
+                for b in members[z+1:]:
+                    pair=tuple(sorted((id(a),id(b))))
+                    if pair in seen_local:
+                        continue
+                    seen_local.add(pair)
+                    checked+=1
+                    kind=_v415_compatible_formulation(a,b)
+                    if kind:
+                        proposals.append((7.0+0.15*(a['tier']==1)+0.15*(b['tier']==1),
+                                          kind,a,b))
+    for _,members in in_passage.items():
+        if len(members)>18:
+            continue
+        for z,a in enumerate(members):
+            for b in members[z+1:]:
+                checked+=1
+                if _v415_explicit_analogy(a,b):
+                    proposals.append((8.0+0.15*(a['tier']==1)+0.15*(b['tier']==1),
+                                      'source-marked structural analogy',a,b))
+    proposals.sort(key=lambda x:(-x[0],x[2]['i'],x[3]['i'],x[1]))
+    output=[]
+    used=set()
+    for score,kind,a,b in proposals:
+        if len(output)>=max_leads:
+            break
+        key=(kind,tuple(sorted((a['i'],b['i']))))
+        if key in used:
+            continue
+        used.add(key)
+        x,y=a['canonical'].participants
+        u,v=b['canonical'].participants
+        left=f'{clean_text(x.text)} {clean_text(a["cue"])} {clean_text(y.text)}'
+        right=f'{clean_text(u.text)} {clean_text(b["cue"])} {clean_text(v.text)}'
+        if left.casefold()==right.casefold():
+            continue
+        evidence=[a['i'],b['i']] if a['i']!=b['i'] else [a['i']]
+        # Both grammatical observations are retained even when in one source
+        # passage. One passage is ONE source, never independent support.
+        name=('Source-marked analogy' if 'analogy' in kind else 'Related formulation')
+        name+=': '+clean_text(left)[:105]+' / '+clean_text(right)[:105]
+        comparison={
+            'name':name,'pair':a['pair'],
+            'category':'conceptual comparison (review only)',
+            'comparison_kind':kind,'score':score,
+            'evidence':[a['i'],b['i']], 'distinct_evidence':evidence,
+            'sentences':[a['sentence'],b['sentence']],
+            'cue_text':[a['cue_context'],b['cue_context']],
+            'total_observations':2,'separated_examples':len(evidence),
+            'qualified_examples':2,'tier_1_examples':0,'validation_tier':2,
+            'graph_eligible':False,'level':'Conceptual comparison for review',
+            'frame':a['frame'],'stance':'comparison_not_equivalence',
+            'polarity':'not assessed across propositions',
+            'modality':'independently sourced',
+            'participants':[(x.text,x.head,x.start,x.end),
+                            (y.text,y.head,y.start,y.end),
+                            (u.text,u.head,u.start,u.end),
+                            (v.text,v.head,v.start,v.end)],
+            'aggregation_signature':'separate propositions: NO evidence pooling',
+            'proposition_consistency':'similarity for review; NOT corroboration',
+            'proposition':{
+                'speech_act':'source_comparison',
+                'source_scope':a['sentence'][:260]+' / '+b['sentence'][:260],
+                'source_qualifiers':['source context or analogy requires review'],
+            },
+            'review_priority_components':{
+                'independent_propositions':2,'independent_passages':len(evidence),
+                'explicit_analogy_marker':kind=='source-marked structural analogy',
+                'interpretation':'review candidate, not equivalence or contradiction'},
+            'question':(
+                'Does the source establish an analogy between these separately '
+                'extracted propositions?' if kind=='source-marked structural analogy'
+                else 'Are these closely related formulations of a concept, '
+                     'and which modifiers or contexts distinguish them?'),
+            'caution':('These are two distinct source-grounded statements. '
+                       'Shared words or grammatical shape do NOT demonstrate '
+                       'semantic equivalence, corroboration, causality or truth. '
+                       'No graph edge or strict evidence count is created.'),
+        }
+        comparison['covered_by']=_hybrid_strict_overlap(comparison,strict_findings,passages)
+        if not comparison['covered_by']:
+            output.append(comparison)
+    stats={'candidate_pairs_evaluated':checked,
+           'parallel_formulations':sum(x['comparison_kind']!='source-marked structural analogy'
+                                       for x in output),
+           'source_marked_analogies':sum(x['comparison_kind']=='source-marked structural analogy'
+                                       for x in output),
+           'selected':len(output),
+           'scope':'review-only, no equivalence or corroboration credit; deterministic local patterns'}
+    return output,stats
+
+
+def hybrid_conceptual_benchmark():
+    """Synthetic positive/negative tests, not independent real-corpus accuracy."""
+    def r(subject,object_,*,i=0,source='sample.txt',sentence='Example.',
+          predicate='be',category='role / identity',polarity='affirmative',
+          tier=1,voice='active',modality='unqualified',stance='source_assertion'):
+        a=RelationParticipant(subject,_hybrid_head(subject),0,len(subject),'subject')
+        b=RelationParticipant(object_,_hybrid_head(object_),20,20+len(object_),'object')
+        c=RelationRecord((a,b),sentence,predicate,0,len(predicate),category,
+             polarity,modality,stance,source,voice,i,'synthetic',tier,'')
+        return {'source':source,'frame':source,'i':i,'sentence':sentence,
+                'canonical':c,'category':category,'voice':voice,
+                'cue':predicate,'predicate_lemma':predicate,
+                'polarity':polarity,'modality':modality,'stance':stance,
+                'tier':tier,'validation_note':'',
+                'proposition':{'speech_act':'source_statement','source_qualifiers':[]}}
+    sex1=r('Sex','a manifestation of Gender',i=0)
+    sex2=r('Sex','a material manifestation of Gender',i=8)
+    exec1=r('the members','the executive department',i=0,predicate='appoint',
+             category='authority / influence',voice='passive')
+    legis=r('the members','the legislative department',i=3,predicate='appoint',
+            category='authority / influence',voice='passive')
+    analogy='THE ALL creates the Universe in a manner akin to the process whereby Man creates Mental Images.'
+    all_creates=r('THE ALL','the Universe',sentence=analogy,predicate='create',
+                  category='source-described consequence')
+    man_creates=r('Man','Mental Images',sentence=analogy,predicate='create',
+                  category='source-described consequence')
+    no_marker='THE ALL creates the Universe, and Man creates Mental Images.'
+    tests=[
+       ('modifier-only formulations link',_v415_compatible_formulation(sex1,sex2) is not None),
+       ('different institutional agents do not link',_v415_compatible_formulation(exec1,legis) is None),
+       ('no cross-source formulation equivalence',_v415_compatible_formulation(sex1,r('Sex','a material manifestation of Gender',i=8,source='another.txt')) is None),
+       ('no positive-negative formulation link',_v415_compatible_formulation(sex1,r('Sex','a material manifestation of Gender',i=8,polarity='negated')) is None),
+       ('no generic reference formulation',_v415_compatible_formulation(r('it','a law of nature'),r('it','a great law of nature',i=2)) is None),
+       ('source-marked analogy links',_v415_explicit_analogy(all_creates,man_creates)),
+       ('unmarked parallel not assumed analogy',not _v415_explicit_analogy(r('THE ALL','the Universe',sentence=no_marker,predicate='create',category='source-described consequence'),r('Man','Mental Images',sentence=no_marker,predicate='create',category='source-described consequence'))),
+       ('different predicates not analogies',not _v415_explicit_analogy(all_creates,r('Man','Mental Images',sentence=analogy,predicate='control',category='source-described consequence'))),
+       ('identical arguments not analogies',not _v415_explicit_analogy(all_creates,r('THE ALL','the Universe',sentence=analogy,predicate='create',category='source-described consequence'))),
+       ('questions excluded',not _v415_explicit_analogy(all_creates,dict(man_creates,proposition={'speech_act':'question'}))),
+    ]
+    return {'passed':sum(bool(ok) for _,ok in tests),'total':len(tests),
+            'failures':[label for label,ok in tests if not ok],
+            'scope':'known synthetic examples only; not independent text validation'}
+
 def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_probes=4):
     """Keep independently grounded propositions distinct BEFORE ranking them.
 
@@ -4819,6 +5093,8 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
         if not probe['covered_by']:
             candidates.append(probe)
     variations=_v414_context_variations(records,passages,strict_findings)
+    conceptual, conceptual_stats = _v415_conceptual_comparisons(
+        records, passages, strict_findings, max_leads=3)
     candidates.extend(variations)
     candidates.sort(key=lambda r:(-r['score'],-r['separated_examples'],
                                   -r['tier_1_examples'],r['name']))
@@ -4852,6 +5128,8 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
         'contextual_variations_selected':sum(p['category']=='contextual relationship variation'
                                              for p in selected),
         'aggregation_benchmark':hybrid_aggregation_benchmark(),
+        'conceptual_comparisons':conceptual_stats,
+        'conceptual_benchmark':hybrid_conceptual_benchmark(),
         'candidate_edges':len(candidates),
         'selected_edges':len(selected),
         'graph_eligible_edges':len(graph_edges),
@@ -4871,7 +5149,7 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
         'scope':'trained grammar, conservative proposition grouping and review-only context variations',
         'not_calibrated':True,
     })
-    return selected,bridges,semantic,stats
+    return selected,bridges,semantic,conceptual,stats
 
 def hybrid_probe_csv(analysis):
     """Flat, source-traceable hybrid observations; spreadsheet-safe output."""
@@ -4884,7 +5162,8 @@ def hybrid_probe_csv(analysis):
             'review_priority_components', 'proposition_consistency', 'aggregation_signature']
     wr = csv.DictWriter(result, fieldnames=keys)
     wr.writeheader()
-    for kind, collection in (('typed relationship', analysis.get('hybrid_probes', [])),
+    for kind, collection in (('conceptual comparison', analysis.get('hybrid_conceptual', [])),
+                             ('typed relationship', analysis.get('hybrid_probes', [])),
                              ('graph concept bridge', analysis.get('hybrid_bridges', [])),
                              ('semantic retrieval', analysis.get('hybrid_semantic', []))):
         for entry in collection:
@@ -5149,7 +5428,7 @@ def build_analysis(passages, profile):
     # Hybrid typed-cue and distributional retrieval probes run in parallel with
     # (not instead of) the existing findings and Signal Layer. Neither changes
     # strict finding counts or triggers external model requests.
-    hybrid_probes, hybrid_bridges, hybrid_semantic, hybrid_stats = hybrid_relationship_layer(
+    hybrid_probes, hybrid_bridges, hybrid_semantic, hybrid_conceptual, hybrid_stats = hybrid_relationship_layer(
         passages, X, terms, topics, findings)
     hybrid_stats['fixture_benchmark'] = hybrid_fixture_benchmark()
     # Annotate overlap after strict findings exist, before final signal display.
@@ -5176,7 +5455,7 @@ def build_analysis(passages, profile):
             "findings": findings, "evidence_ledger": ledger, "investigative_leads": investigation,
             "candidate_audit": candidate_audit, "signals": signals,
             "hybrid_probes": hybrid_probes, "hybrid_bridges": hybrid_bridges,
-            "hybrid_semantic": hybrid_semantic,
+            "hybrid_semantic": hybrid_semantic, "hybrid_conceptual": hybrid_conceptual,
             "transcript_patterns": transcript_patterns, "terms": common, "X": X, "vectorizer": vec,
             "sources": sources, "W": W, "pid_to_idx": {p.pid: i for i, p in enumerate(passages)},
             "diagnostics": {"zero_vectors": int((~valid).sum()),
@@ -6367,6 +6646,21 @@ def export_report(analysis):
             rows += [f"Evidence [{p.pid}] {p.source}, {p.location}",
                      'Observed relationship wording: ' + cue,
                      'Observed sentence: ' + sentence, '', '````text', p.text, '````', '']
+    rows += ['', '## Experimental conceptual comparisons · review only', '',
+             'These leads compare separate grounded propositions. They do NOT merge evidence, establish equivalence, or qualify for graph edges.', '']
+    if not analysis.get('hybrid_conceptual'):
+        rows += ['No conservative related-formulation or source-marked analogy leads qualified.', '']
+    for n, lead in enumerate(analysis.get('hybrid_conceptual', []),1):
+        rows += [f"### Conceptual lead {n}: {lead['name']}", '',
+                 'Comparison type: '+lead.get('comparison_kind','review-only'),
+                 'Evidence passages: '+str(len(set(lead['evidence']))),
+                 'Proposition relationship: '+lead.get('proposition_consistency','not equivalent'),
+                 'Question: '+lead['question'], 'Caution: '+lead['caution'], '']
+        for idx,sentence,cue in zip(lead['evidence'],lead['sentences'],lead['cue_text']):
+            p=analysis['passages'][idx]
+            rows += [f"Evidence [{p.pid}] {p.source}, {p.location}",
+                     'Observed proposition: '+sentence,
+                     'Observed wording: '+cue,'', '````text',p.text,'````','']
     rows += ['', '## Experimental two-edge concept bridges', '',
              'These are source-traceable graph paths, NOT transitive relationships or causal findings.', '']
     if not analysis.get('hybrid_bridges'):
@@ -6732,6 +7026,20 @@ def main():
                     st.text(p.text)
         if not analysis.get('hybrid_probes'):
             st.caption('No typed cue-linked relationships passed screening.')
+        st.subheader('Experimental conceptual comparisons · review only')
+        st.caption('Related formulations and explicitly source-marked analogies are separate propositions, not corroborating evidence or graph edges. Inspect original context.')
+        for n, lead in enumerate(analysis.get('hybrid_conceptual', []),1):
+            with st.expander(f"Conceptual lead {n}: {lead['name']}"):
+                st.write(lead['question'])
+                st.caption('Comparison method: '+lead.get('comparison_kind','source review'))
+                st.caption(lead['caution'])
+                for idx,sentence,cue in zip(lead['evidence'],lead['sentences'],lead['cue_text']):
+                    p=analysis['passages'][idx]
+                    st.caption(f"Evidence [{p.pid}] {p.source} · {p.location} · cue: {cue}")
+                    st.text(sentence)
+                    st.text(p.text)
+        if not analysis.get('hybrid_conceptual'):
+            st.caption('No distinct related-formulation or source-marked analogy leads passed conservative screening.')
         st.subheader('Experimental two-edge concept bridges')
         st.caption('Two source-linked edges share a literal concept. No relationship between the outer nodes is inferred.')
         for n, bridge in enumerate(analysis.get('hybrid_bridges', []), 1):
