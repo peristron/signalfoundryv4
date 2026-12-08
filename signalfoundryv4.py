@@ -24,7 +24,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.11.0"
+APP_VERSION = "4.11.2"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 2_000_000
 MAX_PASSAGES = 3200
@@ -2630,7 +2630,7 @@ def exploratory_signal_layer(passages, topics, topic_pairs, norm_w,
     }
 
 
-# v4.10 experimental relationship probes. This layer is additive: none of its
+# v4.11.2 experimental relationship probes. This layer is additive: none of its
 # observations are counted as evidence-backed findings or passed to the AI layer.
 # It uses only already-required scikit-learn; no downloads or external API calls.
 from sklearn.decomposition import TruncatedSVD
@@ -2948,6 +2948,12 @@ def _hybrid_left_phrase(clause, cue_start):
     if matches:
         start, value = max(matches, key=lambda r: r[0])
         value = value.strip()
+        if (value.casefold().startswith('that ') and
+                re.search(r'\b(?:reported|said|claimed|argued|found|'
+                          r'indicated|explained|observed)\s*$',
+                          trimmed[:start], re.I)):
+            start += 5
+            value = value[5:]
         if len(value) <= 110 and len(_HYBRID_MENTION_WORD.findall(value)) >= 2:
             return (value, start, start + len(value))
     # A short bare proper noun is allowed; a long unparsed phrase is not.
@@ -2968,7 +2974,7 @@ def _hybrid_right_phrase(clause, cue_end):
     if not rest:
         return None
     cut = min(len(rest), 125)
-    for m in re.finditer(r'[,;.!?]|\b(?:who|which|whereas|although|because)\b', rest, re.I):
+    for m in re.finditer(r'[,;.!?]|\s+[—–]\s+|\b(?:who|which|whereas|although|because)\b', rest, re.I):
         cut = min(cut, m.start())
         break
     text = rest[:cut]
@@ -2999,6 +3005,129 @@ def _hybrid_participant(sentence, absolute_start, absolute_end, role):
                                absolute_start, absolute_end, role)
 
 
+# v4.11.2: A literal substring is not automatically a grammatical argument.
+# These checks deliberately preserve original passages, but prevent invalid
+# source material from becoming high-tier relation records.
+_HYBRID_TRAILING_FUNCTION = re.compile(
+    r"\b(?:of|to|for|with|by|from|as|in|on|at|over|under|between|than|and|or|the|a|an)\s*$", re.I)
+_HYBRID_ADVERBIAL_INVERSION = re.compile(
+    r"^(?:yet\s+)?(?:so|how|as|too)\s+[a-z-]+(?:\s+[a-z-]+){0,2}$", re.I)
+_HYBRID_BAD_NP_START = re.compile(
+    r"^(?:in\s+(?:requiring|order|response|addition|contrast)|"
+    r"(?:rather|instead|because|although|whereas|however)\b)", re.I)
+_HYBRID_UNRESOLVED_HEADS = frozenset({
+    'result', 'thing', 'this', 'that', 'it', 'they', 'them', 'one',
+    'someone', 'something', 'matter', 'situation', 'case', 'former', 'latter'})
+_HYBRID_KINSHIP_METAPHOR = re.compile(
+    r"^(?:the\s+|a\s+|an\s+)?(?:mother|father|sister|brother|parent)\s+of\b", re.I)
+_HYBRID_COPULA_SIMPLE = re.compile(r"^(?:is|are|was|were)\s+(?:a|an|the)$", re.I)
+_HYBRID_MIXED_OCR = re.compile(r"\b[a-z]{1,}[A-Z][a-z]{1,}\b")
+_HYBRID_MIDPAGE = re.compile(r"\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?\s+\d{1,4}\s+(?=[a-z])")
+_HYBRID_EMBEDDED_PAGE = re.compile(r"\b\d{1,3}\s+(?:The|A|An)\s+[A-Z][A-Za-z]{3,}\b")
+_HYBRID_PAGE_PREFIX = re.compile(r"^\s*\d{1,4}\s+[A-Z][a-z]{2,}\s+", re.I)
+_HYBRID_CHAPTER_MARKER = re.compile(
+    r"\b(?:FEDERALIST\s+No\.?\s*[IVXLCDM0-9]+|"
+    r"The Same Subject Continued|Table of Contents)\b", re.I)
+
+
+def _hybrid_sentence_quality(sentence):
+    """Return structural text-quality flags, without rewriting evidence."""
+    text = str(sentence or '').strip()
+    words = _HYBRID_MENTION_WORD.findall(text)
+    flags = []
+    if _HYBRID_CHAPTER_MARKER.search(text):
+        flags.append('chapter/index or table-of-contents text')
+    if not re.search(r'[.!?][\"\'\u201d\u2019)]*\s*$', text):
+        # Short nonterminal lines are far more likely to be titles/headers
+        # than an independent assertion. Longer OCR excerpts remain reviewable.
+        if len(words) <= 22:
+            flags.append('heading or nonterminal fragment')
+    if (_HYBRID_PAGE_PREFIX.search(text) or _HYBRID_MIDPAGE.search(text) or
+            _HYBRID_EMBEDDED_PAGE.search(text)):
+        flags.append('intrusive page number/header')
+    if _HYBRID_MIXED_OCR.search(text) or text.count('^') > 0:
+        flags.append('OCR-distorted token')
+    if len(words) < 5:
+        flags.append('insufficient sentence context')
+    return flags
+
+
+def _hybrid_argument_quality(a, b, category, cue):
+    """Validate syntax-shaped spans separately from character grounding."""
+    flags=[]
+    for participant in (a,b):
+        phrase=participant.text.strip()
+        if (_HYBRID_TRAILING_FUNCTION.search(phrase) or
+                _HYBRID_ADVERBIAL_INVERSION.fullmatch(phrase) or
+                _HYBRID_BAD_NP_START.search(phrase)):
+            flags.append('fragment/inversion instead of nominal participant')
+        if len(_HYBRID_MENTION_WORD.findall(phrase)) > 10:
+            flags.append('oversized argument')
+        if phrase.lower().startswith(('so ', 'as ', 'in requiring ', 'yet so ')):
+            flags.append('non-nominal clause material')
+        if _HYBRID_MIXED_OCR.search(phrase) or re.search(r"""[/^]['"]|\^""", phrase):
+            flags.append('OCR-distorted argument')
+        if re.match(r'^(?:the\s+)?same\b', phrase, re.I):
+            flags.append('comparative adjective rather than identity')
+    if a.head in _HYBRID_UNRESOLVED_HEADS or b.head in _HYBRID_UNRESOLVED_HEADS:
+        flags.append('unresolved generic referent')
+    if re.match(r'^(?:(?:the|a|an)\s+)?one\b', b.text, re.I):
+        flags.append('anaphoric identity complement')
+    if category == 'role / identity' and re.match(
+            r'^(?:the\s+)?only\b', b.text, re.I):
+        flags.append('uniqueness/metaphor requires context')
+    if re.search(r'\b(?:they|he|she|we|it|that|which)\s+'
+                 r'(?:become|becomes|became|produces?|regulates?|'
+                 r'reflects?|claims?|results?|gains?|loses?|appears?)\b',
+                 a.text, re.I):
+        flags.append('embedded finite verb in nominal argument')
+    if re.search(r'\b(?:becomes?|became|regulates?|produces?|approves?|'
+                 r'controls?|requires?|results?|depends?|increases?|'
+                 r'decreases?|gains?|loses?|indicates?)\b', b.text, re.I):
+        flags.append('secondary finite clause inside object')
+    if re.match(r'^(?:and|or|but)\b', b.text, re.I):
+        flags.append('coordination instead of object')
+    if re.match(r'^[A-Za-z]+ing$', b.text.strip()):
+        flags.append('bare gerund/list item instead of noun object')
+    if category == 'comparison / contrast' and cue.casefold().strip() in {
+            'more than', 'less than', 'instead of', 'rather than'}:
+        flags.append('comparison scope not established by local phrase heuristics')
+    if category == 'role / identity' and _HYBRID_KINSHIP_METAPHOR.match(b.text):
+        flags.append('possibly figurative identity')
+    if re.search(r'\b(?:of|to|for|from|with|in|on|under|over|between|by)\s+$',
+                 a.text, re.I):
+        flags.append('truncated subject before verb')
+    if category == 'role / identity' and _HYBRID_COPULA_SIMPLE.fullmatch(cue.strip()):
+        if re.match(r'^(?:more|less|the one|the other)\b', b.text, re.I):
+            flags.append('comparative rather than identity')
+    # Compare 'as X as Y' belongs to the comparison family; the bare 'as the'
+    # between adjectival phrases is not a role/identity assertion.
+    if (category == 'role / identity' and
+            re.search(r'\bas\s+(?:[a-z-]+\s+){0,2}as\s+the\b',
+                      a.text + ' ' + cue, re.I)):
+        flags.append('comparative construction')
+    return list(dict.fromkeys(flags))
+
+
+def _hybrid_referent_signature(row):
+    """Avoid merging explicitly distinct referents under a shared noun head."""
+    a,b=row['canonical'].participants
+    parts=[]
+    for participant in (a,b):
+        text=participant.text.casefold().strip()
+        m=re.match(r'^(my|your|his|her|their|our|this|that|those|these)\s+', text)
+        scope=m.group(1) if m else ''
+        # Retain explicit 'of X' complement when a copula identifies something
+        # as a creation/member/part of a particular other entity.
+        modifier=''
+        if row['category']=='role / identity':
+            prep=re.search(r'\bof\s+([a-z][a-z\s-]{2,45})$', text)
+            if prep:
+                modifier='of:'+re.sub(r'\s+', ' ', prep.group(1)).strip()
+        parts.append((participant.head,scope,modifier))
+    return tuple(parts)
+
+
 def _hybrid_quality_flags(sentence, clause, a, b, category, cue, frame):
     modal = bool(_HYBRID_CLAUSE_MODALS.search(clause))
     negated = bool(_HYBRID_NEGATION.search(clause))
@@ -3026,6 +3155,23 @@ def _hybrid_quality_flags(sentence, clause, a, b, category, cue, frame):
                       r'better|worse|different|similar)\b', b.text, re.I)))
     incomplete_parenthesis = any(p.text.count('(') != p.text.count(')')
                                  for p in (a,b))
+    argument_flags = _hybrid_argument_quality(a, b, category, cue)
+    # A nominal-looking phrase inside a preceding prepositional modifier
+    # is not automatically the actor of the finite verb.
+    prefix=sentence[max(0, a.start-9):a.start]
+    if (a.role == 'subject' and
+            re.search(r'\b(?:of|by|for|in|on|with|to|from)\s*$', prefix, re.I)):
+        argument_flags.append('candidate subject is inside a preceding PP')
+    sentence_flags = _hybrid_sentence_quality(sentence)
+    benign_source_warnings = []
+    if 'intrusive page number/header' in sentence_flags:
+        markers=(list(_HYBRID_PAGE_PREFIX.finditer(sentence)) +
+                 list(_HYBRID_MIDPAGE.finditer(sentence)) +
+                 list(_HYBRID_EMBEDDED_PAGE.finditer(sentence)))
+        if markers and all(not any(m.start() < p.end and m.end() > p.start
+                                   for p in (a,b)) for m in markers):
+            sentence_flags.remove('intrusive page number/header')
+            benign_source_warnings.append('page artifact outside extracted relation spans')
     weak_head = any(not p.head or len(p.text.split()) > 12 or len(p.text) > 105
                     for p in (a, b))
     bad_pair = bool(a.head == b.head or not a.head or not b.head)
@@ -3039,7 +3185,7 @@ def _hybrid_quality_flags(sentence, clause, a, b, category, cue, frame):
     tier = 1 if not (modal or negated or attributed or quoted or frame_risk or
                      unresolved or weak_head or bad_pair or role_ambiguous or
                      complex_argument or inversion or fragmentary_attribute or
-                     incomplete_parenthesis) else 2
+                     incomplete_parenthesis or argument_flags or sentence_flags) else 2
     reasons = []
     for condition, note in ((modal, 'modal/hypothetical'), (negated, 'negation'),
                             (attributed, 'reported objection/attribution'),
@@ -3054,7 +3200,10 @@ def _hybrid_quality_flags(sentence, clause, a, b, category, cue, frame):
                             (incomplete_parenthesis, 'unbalanced parenthetical span')):
         if condition:
             reasons.append(note)
-    return tier, ('; '.join(reasons) if reasons else 'direct unqualified cue and literal spans'), (
+    reasons.extend(argument_flags)
+    reasons.extend(sentence_flags)
+    reasons.extend(benign_source_warnings)
+    return tier, ('; '.join(dict.fromkeys(reasons)) if reasons else 'direct unqualified cue, nominal spans and clean source'), (
         'negated' if negated else 'affirmative'), (
         'modal_or_conditional' if modal else 'unqualified'), stance
 
@@ -3062,7 +3211,7 @@ def _hybrid_quality_flags(sentence, clause, a, b, category, cue, frame):
 def _hybrid_frame_update(current, sentence, source):
     """Use explicit headings when available; never infer an implicit referent."""
     heading = re.match(r'^\s*(?:(?:chapter|section|part|book|essay)\s+'
-                       r'[A-Za-z0-9IVXLCDM.:-]+|(?:federalist\s+no\.?\s*\d+))\b',
+                       r'[A-Za-z0-9IVXLCDM.:-]+|(?:federalist\s+no\.?\s*(?:\d+|[IVXLCDM]+)))\b',
                        sentence[:105], re.I)
     if heading:
         return source + ' / ' + clean_text(heading.group()).casefold()
@@ -3130,6 +3279,14 @@ def _hybrid_relation_records(passages, terms, X, topics, limit_records=None):
             sentence = _signal_without_openers(original, openers)
             if len(sentence) < 35 or len(sentence) > 1200:
                 continue
+            source_flags = _hybrid_sentence_quality(sentence)
+            # Index entries and short headers are not claims, even if they
+            # contain otherwise valid cue words. Keep them in source text.
+            if any(x in source_flags for x in (
+                    'chapter/index or table-of-contents text',
+                    'heading or nonterminal fragment')):
+                stats['nonprose_skipped'] += 1
+                continue
             for cs, ce in _hybrid_clause_spans(sentence):
                 clause = sentence[cs:ce]
                 if len(clause.strip()) < 16:
@@ -3156,8 +3313,14 @@ def _hybrid_relation_records(passages, terms, X, topics, limit_records=None):
                     matches.append((m.start(), m.end(), category,
                                     m.group(), 'passive'))
                 for start, end, category, cue, mode in sorted(matches)[:18]:
+                    if (re.search(r'\b(?:self|newly|recently|previously)\s*[- ]\s*$',
+                                  clause[max(0,start-16):start], re.I) and
+                            cue.casefold().endswith(('ed', 'ing'))):
+                        # A participial modifier is not a finite relation.
+                        continue
                     if category == 'source-described consequence' and cue.casefold() == 'causes':
-                        if re.match(r'\s+(?:in|of|for|before)\b', clause[end:]):
+                        if (re.match(r'\s+(?:in|of|for|before|and|or)\b', clause[end:]) or
+                                re.match(r'\s+[A-Za-z]+ing\b', clause[end:])):
                             continue
                     # A participle modifying the following noun is not a
                     # finite relation, e.g. 'the appointed authority'.
@@ -3277,6 +3440,26 @@ def hybrid_fixture_benchmark():
         ('A SECOND objection to the Senate, as a court of impeachments, '
          'is that it concentrates power.',
          ('court', 'senate'), 1, False),
+        ('The first means of recognition is the sense of hearing.',
+         ('means', 'sense'), 1, True),
+        ('Yet so strong is the parental ambition among those Polygons that they forget the rule.',
+         ('ambition', 'strong'), 1, False),
+        ('So great is the terror with which they remember the revolt.',
+         ('great', 'terror'), 1, False),
+        ('48 Flatland ancestry is a fit partner for one of the nobles.',
+         ('ancestry', 'partner'), 1, False),
+        ('The power of regulating the militia is fundamental to government.',
+         ('militia', 'power'), 1, False),
+        ('The result is the birth of a new atom.',
+         ('birth', 'result'), 1, False),
+        ('The Feminine principle is the one always doing the active creative work.',
+         ('principle', 'work'), 1, False),
+        ('An hereditary or self-appointed authority was mentioned.',
+         ('authority', 'self'), 1, False),
+        ('The Necessity of a Government as Energetic as the One Proposed to the Preservation of the Union',
+         ('energetic', 'proposed'), 1, False),
+        ('The west regional office reported that call volumes increased during the intake migration.',
+         ('call', 'migration'), 1, False),
     ]
     passages = [Passage(j+1, 'fixture.txt', f'line {j+1}', sentence, j+1)
                 for j, (sentence, _, _, _) in enumerate(cases)]
@@ -3339,14 +3522,14 @@ def _hybrid_distinct_evidence(rows, max_rows=3):
 
 
 def _hybrid_semantic_links(passages, X, records, strict_findings=(), max_links=2):
-    """Distributional LSA retrieves possible parallels, never verifies them.
+    """Independent passage retrieval; no typed-extractor prerequisite.
 
-    Similarity is calculated from the *corpus itself*. This is not a pretrained
-    sentence embedding model and does not prove synonymous terms or claims.
-    Both displayed sentences independently contain explicit relation cues.
+    LSA nominates similarities, not equivalent claims. A failing relation
+    detector must not prevent a source passage from entering retrieval.
+    Retrieval remains bounded, corpus-trained and purely computational.
     """
     n, vocab_size = X.shape
-    if n < HYBRID_REVIEW.min_lsa_passages or vocab_size < 12 or len(records) < 3:
+    if n < HYBRID_REVIEW.min_lsa_passages or vocab_size < 12:
         return [], {'status': 'insufficient corpus for LSA', 'evaluated_pairs': 0}
     components = min(HYBRID_REVIEW.lsa_components, n-1, vocab_size-1)
     if components < 3:
@@ -3354,86 +3537,104 @@ def _hybrid_semantic_links(passages, X, records, strict_findings=(), max_links=2
     svd = TruncatedSVD(n_components=components, random_state=42, n_iter=4)
     Z = svd.fit_transform(X).astype(np.float32)
     norms = np.linalg.norm(Z, axis=1)
-    Z /= np.where(norms > 1e-8, norms, 1)[:, None]
-    # One cue-bearing record per passage; bounded matrix, never an all-pairs
-    # similarity materialization across a large uploaded corpus.
-    by_pid = {}
-    for r in sorted(records, key=lambda x: (x['qualified'], x['distance'])):
-        by_pid.setdefault(r['i'], r)
-    sampled = sorted(by_pid.values(), key=lambda r: (r['source'], r['ordinal']))
-    if len(sampled) > 360:
-        positions = np.linspace(0, len(sampled)-1, 360, dtype=int)
-        sampled = [sampled[int(k)] for k in positions]
-    ids = [r['i'] for r in sampled]
-    Sims = Z[ids] @ Z[ids].T
-    proposals = []
-    considered = 0
+    Z /= np.where(norms > 1e-8, norms, 1.0)[:, None]
     strict_ids = {int(i) for f in strict_findings
                   if f.get('kind') not in ('Evidence connection', 'Unusual language')
                   for i in f.get('evidence', [])}
-    for a in range(len(sampled)):
-        r1 = sampled[a]
-        for b in np.argsort(-Sims[a], kind='stable')[1:9]:
-            b = int(b)
-            if b <= a:
+    # Select a deterministic source-spanning sample, not only cue-bearing
+    # paragraphs. Pre-screen title fragments and obviously incomplete inputs.
+    valid = [i for i,p in enumerate(passages)
+             if i not in strict_ids and norms[i] > 1e-7 and
+             len(_HYBRID_MENTION_WORD.findall(p.text)) >= 17 and
+             len(p.text) >= 90 and
+             not any(x in _hybrid_sentence_quality(p.text) for x in (
+                 'chapter/index or table-of-contents text',
+                 'heading or nonterminal fragment'))]
+    if len(valid) > 550:
+        positions = np.linspace(0, len(valid)-1, 550, dtype=int)
+        valid = [valid[int(k)] for k in positions]
+    if len(valid) < 8:
+        return [], {'status': 'insufficient substantive passages',
+                    'components': components, 'examined_passages': len(valid),
+                    'evaluated_pairs': 0, 'selected': 0}
+    matrix = Z[valid]
+    similarities = matrix @ matrix.T
+    wordsets = [set(w for w in tokens(passages[i].text) if len(w) >= 5
+                    and w not in STOP) for i in valid]
+    proposals = []
+    checked = 0
+    for pos, i in enumerate(valid):
+        # Only inspect a bounded number of nearest neighbors per passage.
+        for neighbor in np.argsort(-similarities[pos], kind='stable')[1:13]:
+            neighbor = int(neighbor)
+            if neighbor <= pos:
                 continue
-            r2 = sampled[b]
-            if r1['source'] == r2['source'] and abs(r1['ordinal']-r2['ordinal']) <= 4:
+            j = valid[neighbor]
+            if (passages[i].source == passages[j].source and
+                    abs(passages[i].ordinal-passages[j].ordinal) <= 6):
                 continue
-            if (r1['tier'] != 1 or r2['tier'] != 1 or
-                    r1['frame'] != r2['frame'] or
-                    r1['category'] != r2['category'] or
-                    r1['polarity'] != r2['polarity'] or
-                    r1['modality'] != r2['modality']):
+            sim = float(similarities[pos, neighbor])
+            if sim < .80:
                 continue
-            if r1['pair'] == r2['pair'] or r1['i'] in strict_ids or r2['i'] in strict_ids:
+            wa, wb = wordsets[pos], wordsets[neighbor]
+            if not wa or not wb:
                 continue
-            if _signal_near_duplicate(r1['sentence'], r2['sentence']):
+            overlap = len(wa & wb) / max(1, len(wa | wb))
+            if overlap > HYBRID_REVIEW.lsa_max_literal_jaccard:
                 continue
-            similarity = float(Sims[a, b])
-            if similarity < HYBRID_REVIEW.lsa_candidate_floor:
+            if overlap < .035 and sim < .97:
                 continue
-            entity_a = set(' '.join(r1['pair']).split())
-            entity_b = set(' '.join(r2['pair']).split())
-            # With no shared literal entity the retrieval is especially
-            # ambiguous. Demand unusually high distributional agreement.
-            if not (entity_a & entity_b) and similarity < HYBRID_REVIEW.lsa_no_shared_anchor_floor:
+            if overlap > .29:
                 continue
-            w1 = {w for w in tokens(r1['sentence']) if len(w) >= 5}
-            w2 = {w for w in tokens(r2['sentence']) if len(w) >= 5}
-            lexical = len(w1 & w2) / max(1, len(w1 | w2))
-            if lexical > HYBRID_REVIEW.lsa_max_literal_jaccard:
+            if _signal_near_duplicate(passages[i].text, passages[j].text):
                 continue
-            considered += 1
-            proposals.append((similarity, lexical, r1, r2))
-    proposals.sort(key=lambda x: (-x[0], x[2]['i'], x[3]['i']))
-    chosen = []
-    for similarity, lexical, a, b in proposals:
-        if any(len({a['i'], b['i']} & set(x['evidence'])) > 0 for x in chosen):
+            checked += 1
+            proposals.append((sim, overlap, i, j))
+    proposals.sort(key=lambda r: (-r[0], abs(r[1]-.12), r[2], r[3]))
+
+    def evidence_sentence(p, other_words):
+        candidates = [t for t in _sentences(p.text)
+                      if 18 <= len(t) <= 1000 and
+                      len(_HYBRID_MENTION_WORD.findall(t)) >= 3 and
+                      not _HYBRID_CHAPTER_MARKER.search(t)]
+        if not candidates:
+            return clean_text(p.text)[:700]
+        return max(candidates, key=lambda t: (
+            len(set(tokens(t)) & other_words),
+            min(len(t), 360), -len(t)))
+
+    chosen=[]
+    for sim, overlap, i, j in proposals:
+        if any(i in r['evidence'] or j in r['evidence'] for r in chosen):
             continue
-        chosen.append({'name': (f"Possible parallel: {' / '.join(a['pair'])} "
-                                    f"vs {' / '.join(b['pair'])} · {a['category']}"),
-                       'category': a['category'],
-                       'method': 'distributional retrieval only',
-                       'evidence': [a['i'], b['i']],
-                       'sentences': [a['sentence'], b['sentence']],
-                       'anchors': [a['labels'], b['labels']],
-                       'cues': [a['cue'], b['cue']],
-                       'similarity': round(similarity, 3),
-                       'lexical_overlap': round(lexical, 3),
-                       'level': 'Exploratory retrieval lead',
-                       'question': ('These two source passages have a similar corpus-derived '
-                                    'distributional representation and the same broad relation-cue type. '
-                                    'Do they describe the same underlying issue?'),
-                       'caution': ('Not an asserted shared relationship or paraphrase. '
-                                   'Corpus-trained LSA similarity is a retrieval feature only; '
-                                   'different entities, quotations, qualifiers and context may '
-                                   'make the passages unrelated.')})
+        a, b = passages[i], passages[j]
+        sen_a = evidence_sentence(a, set(tokens(b.text)))
+        sen_b = evidence_sentence(b, set(tokens(a.text)))
+        if _signal_near_duplicate(sen_a, sen_b):
+            continue
+        chosen.append({
+            'name': f'Possible passage parallel: [{a.pid}] ↔ [{b.pid}]',
+            'category': 'distributional thematic retrieval',
+            'method': 'independent passage-level LSA retrieval',
+            'evidence': [i, j],
+            'sentences': [sen_a, sen_b],
+            'anchors': [(), ()],
+            'cues': ['LSA passage match, no relation cue required']*2,
+            'similarity': round(sim, 3),
+            'lexical_overlap': round(overlap, 3),
+            'level': 'Exploratory retrieval lead',
+            'question': ('These passages have related corpus-derived representations. '
+                         'Do they express the same issue, a contrast, or merely '
+                         'similar subject matter? Inspect both excerpts.'),
+            'caution': ('LSA does not establish paraphrase, shared participants, '
+                       'asserted relationship, causality or truth. This retrieval '
+                       'is independent of the relationship-cue extractor.')
+        })
         if len(chosen) >= max_links:
             break
     return chosen, {'status': 'completed', 'components': components,
-                    'cue_passages_examined': len(sampled),
-                    'evaluated_pairs': considered,
+                    'candidate_source': 'all substantive passages, independent of cue records',
+                    'examined_passages': len(valid), 'evaluated_pairs': checked,
                     'selected': len(chosen)}
 
 
@@ -3510,24 +3711,68 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
     records, stats = _hybrid_relation_records(passages, terms, X, topics)
     groups = defaultdict(list)
     for row in records:
-        groups[(row['pair'], row['category'], row['frame'])].append(row)
+        groups[(row['pair'], row['category'], row['frame'],
+                _hybrid_referent_signature(row))].append(row)
     # Rank by independent source support, grounded participant spans and
     # corpus diversity. An unqualified repeated generic copula is not proof.
     candidates = []
-    for (pair, category, frame), rows in groups.items():
-        evidence_rows, _ = _hybrid_distinct_evidence(rows, 3)
+    for (pair, category, frame, referent_signature), rows in groups.items():
+        # Record these observations in diagnostics, but do not present them as
+        # usable relationships when the purported participants are fragments.
+        invalid_markers = (
+            'fragment/inversion instead of nominal participant',
+            'truncated subject before verb',
+            'coordination instead of object',
+            'embedded finite verb in nominal argument',
+            'non-nominal clause material',
+            'candidate subject is inside a preceding PP',
+            'anaphoric identity complement',
+            'secondary finite clause inside object',
+            'OCR-distorted argument',
+            'comparative adjective rather than identity',
+            'heading or nonterminal fragment',
+        )
+        # PP-introduced role appositions (the Senate as a court) are a special
+        # case: valid investigative observations, but remain Tier 2.
+        eligible_rows = [r for r in rows if not any(
+            marker in r['validation_note'] for marker in invalid_markers
+            if not (marker == 'candidate subject is inside a preceding PP' and
+                    r['category'] == 'role / identity' and
+                    r['cue'].casefold().strip() in {'as a','as an','as the'}))]
+        evidence_rows, _ = _hybrid_distinct_evidence(eligible_rows, 3)
         if not evidence_rows:
             continue
         tier_1 = [r for r in evidence_rows if r['tier'] == 1]
         if len(evidence_rows) == 1 and not tier_1:
             # Display a single tier-2 candidate only when it has multiple
             # independently observed literal occurrences in the same source.
-            if len({r['i'] for r in rows}) < 2:
+            if len({r['i'] for r in eligible_rows}) < 2:
                 continue
-        score = (1.8 * len(tier_1) + .9 * (len(evidence_rows)-len(tier_1))
-                 + .25 * min(len(rows), 8)
-                 + .3 * len({r['source'] for r in evidence_rows}))
-        representative = (tier_1 or evidence_rows)[0]
+        # Repeated scoped relationships can be interesting even when quoted
+        # or objected to; do not allow a one-off generic Tier 1 copula to
+        # outrank three independently sourced qualified observations.
+        score = (2.3 * len(evidence_rows) + .75 * len(tier_1)
+                 + .16 * min(len(eligible_rows), 8)
+                 + .2 * len({r['source'] for r in evidence_rows}))
+        if category == 'role / identity' and all(
+                r['cue'].casefold().strip() in {'is the', 'is a', 'is an'}
+                for r in evidence_rows):
+            score -= 0.45
+        if pair[0] in {'government', 'power', 'authority', 'state'} and pair[1] in {
+                'government', 'power', 'authority', 'state'}:
+            score -= 1.2
+        representative = sorted(tier_1 or evidence_rows,
+            key=lambda r: (len(r['validation_note'].split(';')), -len(r['sentence']),
+                           r['i']))[0]
+        if representative['tier'] == 1 and category == 'role / identity':
+            # Better-delineated noun phrases take precedence over one-off
+            # token-level causation or comparison cues.
+            if len(_HYBRID_MENTION_WORD.findall(representative['labels'][1])) >= 4:
+                score += 1.25
+            if len(_HYBRID_MENTION_WORD.findall(representative['labels'][0])) >= 3:
+                score += 0.45
+        if category == 'source-described consequence' and len(evidence_rows) == 1:
+            score -= .15
         canonical = representative['canonical']
         left, right = canonical.participants
         # The headline keeps complete literal participant phrases, not bare
@@ -3538,7 +3783,7 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
                  'cue_text': [r['cue_context'] for r in evidence_rows],
                  'evidence': [r['i'] for r in evidence_rows],
                  'sentences': [r['sentence'] for r in evidence_rows],
-                 'total_observations': len(rows),
+                 'total_observations': len(eligible_rows),
                  'same_stretch_repetitions': 0,
                  'separated_examples': len(evidence_rows),
                  'qualified_examples': sum(r['tier'] != 1 for r in evidence_rows),
@@ -3548,8 +3793,11 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
                  'level': ('Developing relationship probe' if len(evidence_rows) >= 2
                            else 'Exploratory relationship probe'),
                  'score': score, 'frame': frame,
-                 'graph_eligible': (len(tier_1) >= 2),
+                 'graph_eligible': (len(tier_1) >= 2 and
+                                    len({r['i'] for r in tier_1}) >= 2 and
+                                    len({r['ordinal'] for r in tier_1}) >= 2),
                  'validation_tier': (1 if tier_1 else 2),
+                 'referent_signature': referent_signature,
                  'validation_note': representative['validation_note'],
                  'participants': [(left.text, left.head, left.start, left.end),
                                   (right.text, right.head, right.start, right.end)],
@@ -3569,11 +3817,13 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
         probe['covered_by'] = covered
         if not covered:
             candidates.append(probe)
-    candidates.sort(key=lambda r: (-r['tier_1_examples'],
-                                   -int(r['separated_examples'] >= 2),
-                                   -r['score'], r['name']))
+    candidates.sort(key=lambda r: (-r['score'], -r['separated_examples'],
+                                   -r['tier_1_examples'], r['name']))
     selected = []
     for probe in candidates:
+        # Do not fill the display quota with single uncertain fragments.
+        if probe['separated_examples'] == 1 and probe['validation_tier'] != 1:
+            continue
         if any((probe['pair'] == old['pair'] and probe['category'] == old['category'])
                or (set(probe['evidence']) & set(old['evidence']))
                for old in selected):
@@ -3597,7 +3847,7 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
                   'semantic_retrieval': semantic_stats,
                   'graph_bridges': bridge_stats,
                   'review_settings': vars(HYBRID_REVIEW),
-                  'scope': 'bounded clause-first participant spans; not a dependency parse',
+                  'scope': 'bounded clause-first participant spans; heuristic NP validation, not a dependency parse',
                   'not_calibrated': True})
     return selected, bridges, semantic, stats
 
