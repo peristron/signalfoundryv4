@@ -23,7 +23,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.9.0"
+APP_VERSION = "4.9.1"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 2_000_000
 MAX_PASSAGES = 3200
@@ -2236,134 +2236,266 @@ def _evidence_bridge(passages, selected, left, right):
 
 
 # The experimental Signal Layer is independent of high-precision findings.
-# Its strength labels describe observable textual support, NEVER probability,
-# semantic correctness, source credibility, or confidence that a claim is true.
+# Strength is an ordinal evidence-review priority, never a probability of truth.
 _SIGNAL_TOPIC_NOISE = frozenset({
     'mr', 'mrs', 'ms', 'sir', 'don', 'll', 've', 're', 'didn', 'couldn',
     'wouldn', 'isn', 'wasn', 'weren', 'hasn', 'hadn', 'doesn',
     'one', 'two', 'three', 'four', 'some', 'people', 'men', 'man',
+    'great', 'greater', 'good', 'many', 'much', 'little', 'large',
+    'new', 'old', 'left', 'right', 'time', 'thing', 'things',
+    'cause', 'causes', 'caused', 'produce', 'produces', 'produced',
+    'create', 'creates', 'created', 'change', 'changed', 'changes',
+    'make', 'makes', 'made', 'principle', 'principles',
 })
+_SIGNAL_RELATION_CUES = re.compile(
+    r'\b(?:depend(?:s|ed)?\s+on|because|therefore|hence|thus|'
+    r'leads?\s+to|results?\s+in|caus(?:e|es|ed|ing)|'
+    r'prevent(?:s|ed|ing)?|require(?:s|d)?|'
+    r'contrasts?\s+with|differs?\s+from|compared\s+(?:to|with)|'
+    r'whereas|while|rather\s+than|instead\s+of|'
+    r'by\s+means\s+of|enabl(?:e|es|ed|ing)|'
+    r'produces?|creates?|influenc(?:e|es|ed|ing)|'
+    r'undermin(?:e|es|ed|ing)|threaten(?:s|ed|ing)?|'
+    r'support(?:s|ed|ing)?|oppos(?:e|es|ed|ing)|'
+    r'connect(?:s|ed|ing)?|links?\s+to|associated\s+with)\b', re.I)
 
 
-def _signal_anchor_terms(topic):
-    """Only literal, reasonably specific lexical anchors, not LLM concepts."""
+def _signal_anchor_terms(topic, passage_frequency=None, corpus_size=0):
+    """Extract interpretable anchors, filtering generic and near-ubiquitous terms.
+
+    A bigram is permitted when it adds specificity, but single topical words
+    must be matchable within the original sentence. No inferred synonyms.
+    """
     result = []
-    for term in topic['terms']:
-        if (len(term) < 4 or term in _SIGNAL_TOPIC_NOISE or
-                all(piece in _SIGNAL_TOPIC_NOISE for piece in term.split())):
+    for term in topic['terms'][:7]:
+        term = str(term).lower().strip()
+        pieces = term.split()
+        if not pieces or any(len(piece) < 4 or piece in _SIGNAL_TOPIC_NOISE
+                             or piece in STOP for piece in pieces):
             continue
+        if passage_frequency is not None and corpus_size >= 15:
+            # Extremely widespread terms are poor discriminators. Retain a
+            # viable anchor set when a corpus genuinely has few other terms.
+            prevalence = passage_frequency.get(term, 0) / corpus_size
+            if prevalence > .52:
+                continue
         if term not in result:
             result.append(term)
-    return result[:5]
+    return result[:6]
+
+
+def _signal_term_present(sentence, term):
+    return bool(re.search(r'(?<!\w)' + re.escape(term) + r'(?!\w)',
+                          sentence, re.I))
 
 
 def _signal_sentence_bridge(text, left, right):
-    """Return original sentence supporting a candidate cross-topic bridge."""
+    """Backward-compatible helper: require both actual displayed anchors."""
     for sentence in _sentences(text):
-        if _anchored_terms(sentence, left) and _anchored_terms(sentence, right):
+        if any(_signal_term_present(sentence, x) for x in left) and any(
+                _signal_term_present(sentence, y) for y in right):
             return sentence
     return ''
 
 
+def _signal_best_match(sentence, left, right, df, size):
+    """Find a literal anchor pair in this very sentence and grade its specificity."""
+    la = [x for x in left if _signal_term_present(sentence, x)]
+    rb = [x for x in right if _signal_term_present(sentence, x)]
+    if not la or not rb:
+        return None
+    choices = []
+    for x in la:
+        for y in rb:
+            if x == y or (x in y.split() or y in x.split()):
+                continue
+            # IDF-like distinctiveness uses measured passage occurrence, not
+            # calibrated significance or NMF-compositional independence.
+            sx = math.log((size + 1) / (df.get(x, 0) + 1))
+            sy = math.log((size + 1) / (df.get(y, 0) + 1))
+            specificity = min(sx, sy)
+            match_x = re.search(r'(?<!\w)' + re.escape(x) + r'(?!\w)', sentence, re.I)
+            match_y = re.search(r'(?<!\w)' + re.escape(y) + r'(?!\w)', sentence, re.I)
+            distance = abs(match_x.start() - match_y.start())
+            relational = bool(_SIGNAL_RELATION_CUES.search(sentence))
+            # Nearby explicit relationship cues are more diagnostic than a
+            # generic cue elsewhere in a long sentence.
+            between = sentence[min(match_x.start(), match_y.start()):
+                               max(match_x.end(), match_y.end())]
+            directed = bool(_SIGNAL_RELATION_CUES.search(between))
+            quality = specificity + .42 * directed + .15 * (relational and not directed)
+            quality += .13 if distance <= 110 else 0
+            choices.append((quality, specificity, int(directed), int(relational), x, y))
+    if not choices:
+        return None
+    quality, specificity, directed, relational, x, y = max(choices)
+    return {'left': x, 'right': y, 'specificity': specificity,
+            'relation': bool(relational), 'direct_relation': bool(directed),
+            'quality': quality}
+
+
 def exploratory_signal_layer(passages, topics, topic_pairs, norm_w,
                              max_signals=4):
-    """Find source-traceable *investigative* lexical bridges.
+    """Find literal, inspectable investigative signals, including sparse cases.
 
-    The measured factors are: literal anchor matches within one sentence,
-    separated source stretches, and distinct source evidence. NMF activation
-    is used for retrieval only; it cannot validate an asserted relationship.
-    Never emits a truth probability or a causal / contradictory conclusion.
+    Candidate retrieval uses NMF topic pairs, but selection, names and evidence
+    are entirely based on literal sentence matches. The ordinal strength is
+    not a probability or assertion of semantic truth.
     """
-    shortlisted = []
+    size = len(passages)
+    # Only the small set of NMF top terms needs document-frequency measurement.
+    vocab = {str(t).lower().strip() for topic in topics for t in topic['terms'][:7]}
+    df = Counter()
+    for passage in passages:
+        value = passage.text.lower()
+        for term in vocab:
+            if _signal_term_present(value, term):
+                df[term] += 1
+    anchors = [_signal_anchor_terms(topic, df, size) for topic in topics]
+    shortlist = []
+    seen_pairs = 0
     for pair in topic_pairs:
         a, b = pair['a'], pair['b']
-        if pair.get('duplicate_terms') or len(pair['eligible']) < 3:
+        left, right = anchors[a], anchors[b]
+        if pair.get('duplicate_terms') or not left or not right:
             continue
-        left, right = _signal_anchor_terms(topics[a]), _signal_anchor_terms(topics[b])
-        if not left or not right or len(set(left) & set(right)) >= 2:
+        # Strong overlap in labels is uninformative, even if NMF components
+        # happen to activate separately.
+        if len(set(left[:5]) & set(right[:5])) >= 2:
             continue
         bridges = []
+        # Sparse corpora may have a single strong relational sentence; avoid
+        # a global minimum of three NMF co-activations.
         for i in pair['eligible']:
-            sentence = _signal_sentence_bridge(passages[i].text, left, right)
-            if sentence:
-                bridges.append((i, sentence))
-        if len(bridges) < 2:
+            best = None
+            for sentence in _sentences(passages[i].text):
+                match = _signal_best_match(sentence, left, right, df, size)
+                if match and (best is None or match['quality'] > best[2]['quality']):
+                    best = (i, sentence, match)
+            if best:
+                bridges.append(best)
+        if not bridges:
             continue
-        # Source separation, not adjacent paragraph count, measures repetition.
+        seen_pairs += 1
         by_source = defaultdict(list)
-        for i, sentence in bridges:
-            by_source[passages[i].source].append((passages[i].ordinal, i, sentence))
+        for i, sentence, match in bridges:
+            by_source[passages[i].source].append((passages[i].ordinal, i, sentence, match))
         stretches = []
         for source, entries in sorted(by_source.items()):
             previous = -1000
-            for ordinal, i, sentence in sorted(entries):
+            for ordinal, i, sentence, match in sorted(entries):
                 if ordinal - previous > 3:
-                    stretches.append((source, ordinal, i, sentence))
+                    stretches.append((source, ordinal, i, sentence, match))
                 previous = ordinal
-        if len(stretches) < 2:
-            continue
-        # Prefer evidence distributed across the document, with both anchors
-        # in the exact sentence. Avoid selecting only near-duplicate passages.
-        selected = []
-        for _, _, i, sentence in sorted(stretches, key=lambda x: (
-                -min(float(norm_w[x[2], a]), float(norm_w[x[2], b])),
-                x[0], x[1])):
-            if any(passages[j].source == passages[i].source and
-                   abs(passages[j].ordinal-passages[i].ordinal) <= 3 for j, _ in selected):
-                continue
-            if any(fingerprint(sentence) == fingerprint(old) for _, old in selected):
-                continue
-            selected.append((i, sentence))
-            if len(selected) >= 3:
-                break
-        if len(selected) < 2:
-            continue
         distinct_sources = len(by_source)
-        # These are feature levels, NOT calibrated confidence percentages.
-        if len(stretches) >= 4 and len(bridges) >= 5:
+        relation_count = sum(match['relation'] for _, _, match in bridges)
+        direct_count = sum(match['direct_relation'] for _, _, match in bridges)
+        # Choose an actual observed anchor pair as the headline, rather than
+        # the first two arbitrary NMF terms. This guarantees name alignment.
+        anchors_by_pair = defaultdict(list)
+        for i, sentence, match in bridges:
+            anchors_by_pair[(match['left'], match['right'])].append((i, sentence, match))
+        lead_pair = max(anchors_by_pair, key=lambda p: (
+            max(x[2]['quality'] for x in anchors_by_pair[p]),
+            len(anchors_by_pair[p]), p))
+        eligible = anchors_by_pair[lead_pair]
+        matched_stretches = 0
+        for source in sorted({passages[i].source for i, _, _ in eligible}):
+            positions = sorted(passages[i].ordinal for i, _, _ in eligible
+                               if passages[i].source == source)
+            previous = -1000
+            for pos in positions:
+                if pos - previous > 3:
+                    matched_stretches += 1
+                previous = pos
+        # A name must describe *all* displayed examples. Select examples
+        # containing this same pair, not unrelated terms from its NMF topics.
+        evidence = []
+        for i, sentence, match in sorted(eligible, key=lambda r: (
+                -r[2]['quality'], -int(r[2]['direct_relation']),
+                passages[r[0]].source, passages[r[0]].ordinal)):
+            if any(passages[j].source == passages[i].source and
+                   abs(passages[j].ordinal-passages[i].ordinal) <= 3
+                   for j, _, _ in evidence):
+                continue
+            if any(fingerprint(sentence) == fingerprint(old) for _, old, _ in evidence):
+                continue
+            evidence.append((i, sentence, match))
+            if len(evidence) >= 3:
+                break
+        if not evidence:
+            continue
+        explicit_examples = sum(m['relation'] for _, _, m in evidence)
+        directed_examples = sum(m['direct_relation'] for _, _, m in evidence)
+        avg_specificity = sum(m['specificity'] for _, _, m in evidence) / len(evidence)
+        # Independent *literal* prevalence for the displayed headline anchors,
+        # not the compositional NMF activation lift. This is descriptive only.
+        n_both = sum(1 for p in passages if _signal_term_present(p.text, lead_pair[0])
+                     and _signal_term_present(p.text, lead_pair[1]))
+        expected = df[lead_pair[0]] * df[lead_pair[1]] / max(size, 1)
+        enrichment = n_both / expected if expected else 0.0
+        # Strong labels need more than frequent repetition: precise vocabulary,
+        # direct relationship evidence, and separated examples are all required.
+        if (len(evidence) >= 2 and matched_stretches >= 3 and
+            avg_specificity >= 1.30 and directed_examples >= 2 and
+            enrichment >= 1.10):
             level = 'Stronger investigative signal'
-        elif len(stretches) >= 3 or distinct_sources >= 2:
+        elif (len(evidence) >= 2 and avg_specificity >= .85 and
+              (explicit_examples >= 1 or enrichment >= 1.35)):
             level = 'Developing investigative signal'
         else:
             level = 'Exploratory signal'
         strength_rank = {'Stronger investigative signal': 3,
                          'Developing investigative signal': 2,
                          'Exploratory signal': 1}[level]
-        title_left = ' / '.join(left[:2])
-        title_right = ' / '.join(right[:2])
-        shortlisted.append({
-            'name': f'{title_left} ↔ {title_right}',
-            'level': level,
-            'level_rank': strength_rank,
-            'source_count': distinct_sources,
-            'bridge_sentences': len(bridges),
-            'separated_stretches': len(stretches),
-            'evidence': [i for i, _ in selected],
-            'sentences': [sentence for _, sentence in selected],
-            'terms_a': left, 'terms_b': right,
-            'question': ('Do these passages describe a meaningful connection '
-                         'between the two vocabularies, or only share language?'),
-            'caution': ('A lexical bridge is a lead for inspection, not proof of '
-                        'a relationship, cause, disagreement, or authorial intent. '
-                        'Strength reflects repetition and location separation only.'),
+        # Avoid multiplying all score features by corpus length. A strong
+        # single bridge in a short document should remain visible.
+        score = (1.9 * directed_examples + .6 * (explicit_examples-directed_examples)
+                 + min(avg_specificity, 3.0) + .4 * min(len(evidence), 3)
+                 + .3 * min(matched_stretches, 4)
+                 + .35 * min(max(enrichment-1, 0), 2))
+        shortlist.append({
+            'name': f'{lead_pair[0]} ↔ {lead_pair[1]}',
+            'level': level, 'level_rank': strength_rank, 'signal_score': score,
+            'source_count': len({passages[i].source for i, _, _ in eligible}),
+            'bridge_sentences': len(eligible),
+            'separated_stretches': matched_stretches,
+            'evidence': [i for i, _, _ in evidence],
+            'sentences': [sentence for _, sentence, _ in evidence],
+            'terms_a': left, 'terms_b': right, 'display_anchors': lead_pair,
+            'literal_expected': round(expected, 2),
+            'literal_enrichment': round(enrichment, 2),
+            'explicit_examples': explicit_examples,
+            'directed_examples': directed_examples,
+            'question': (f'What, if any, relationship does this source describe '
+                         f'between "{lead_pair[0]}" and "{lead_pair[1]}"? '
+                         'Do the cited sentences support a meaningful connection?'),
+            'caution': ('These exact terms occur in each displayed sentence. '
+                        'Relationship cues are lexical patterns and may be negated, '
+                        'quoted, rhetorical or unrelated to the anchors. Strength '
+                        'is a review priority, not a confidence or truth probability.'),
         })
-    shortlisted.sort(key=lambda r: (-r['level_rank'],
-                                     -r['separated_stretches'],
-                                     -r['bridge_sentences'], r['name']))
-    chosen = []
-    for candidate in shortlisted:
+    shortlist.sort(key=lambda r: (-r['level_rank'], -r['signal_score'], r['name']))
+    chosen, used_names = [], set()
+    for candidate in shortlist:
+        if candidate['name'] in used_names:
+            continue
+        # Distinct displayed evidence: avoid several headlines all drawing
+        # primarily on the same handful of sentences.
         if any(len(set(candidate['evidence']) & set(old['evidence'])) >= 2
                for old in chosen):
             continue
         chosen.append(candidate)
+        used_names.add(candidate['name'])
         if len(chosen) >= max_signals:
             break
     return chosen, {
         'candidate_topic_pairs': len(topic_pairs),
-        'qualified_bridge_pairs': len(shortlisted),
+        'qualified_bridge_pairs': seen_pairs,
+        'note': 'A qualified pair has >=1 literal match; its selected headline can have fewer matches.',
         'displayed_signals': len(chosen),
-        'scope': 'sampled literal same-sentence NMF topic bridges, not a corpus census',
-        'strength': 'ordinal investigative support, not calibrated truth probability',
+        'scope': 'literal sentence-aligned anchors from NMF-retrieved topic pairs; not a census',
+        'strength': 'ordinal evidence-review priority; no calibrated probabilities',
     }
 
 
@@ -2371,7 +2503,8 @@ def signal_layer_csv(analysis):
     """Verbatim evidence and inspectable signal features, spreadsheet safe."""
     out = io.StringIO(newline='')
     fields = ['signal', 'strength', 'bridge_sentences', 'separated_stretches',
-              'source_count', 'source', 'location', 'pid', 'sentence', 'passage']
+              'source_count', 'literal_enrichment', 'explicit_examples',
+              'directed_examples', 'source', 'location', 'pid', 'sentence', 'passage']
     writer = csv.DictWriter(out, fieldnames=fields)
     writer.writeheader()
     for signal in analysis.get('signals', []):
@@ -2380,7 +2513,11 @@ def signal_layer_csv(analysis):
             row = {'signal':signal['name'], 'strength':signal['level'],
                    'bridge_sentences':signal['bridge_sentences'],
                    'separated_stretches':signal['separated_stretches'],
-                   'source_count':signal['source_count'], 'source':passage.source,
+                   'source_count':signal['source_count'],
+                   'literal_enrichment':signal.get('literal_enrichment', 0),
+                   'explicit_examples':signal.get('explicit_examples', 0),
+                   'directed_examples':signal.get('directed_examples', 0),
+                   'source':passage.source,
                    'location':passage.location, 'pid':passage.pid,
                    'sentence':sentence, 'passage':passage.text}
             writer.writerow({k: ("'"+str(v) if str(v).lstrip().startswith(('=', '+', '-', '@'))
@@ -3746,13 +3883,13 @@ def export_report(analysis):
                      f"  - Caution: {lead['caution']}"]
     rows += ['', '## Experimental Signal Layer · investigative indicators', '',
              'These signals are NOT verified relationships and are NOT included in the evidence-backed finding counts.',
-             'Strength labels are ordinal descriptors of literal co-expression and separated text stretches, NOT calibrated probabilities or confidence scores.', '']
+             'Strength labels are ordinal review priorities derived from literal matches, specific language, relationship cues, and separated evidence; NOT calibrated probabilities or confidence scores.', '']
     if not analysis.get('signals'):
-        rows += ['No repeated, separated literal bridge signals met the exploratory criteria.', '']
+        rows += ['No source-grounded literal signal qualified in this corpus.', '']
     for n, signal in enumerate(analysis.get('signals', []), 1):
         rows += [f"### Signal {n}: {signal['name']}", '',
                  f"Strength: {signal['level']}",
-                 f"Same-sentence bridge passages: {signal['bridge_sentences']}; separated stretches: {signal['separated_stretches']}; sources: {signal['source_count']}",
+                 f"Literal candidate passages: {signal['bridge_sentences']}; separated stretches: {signal['separated_stretches']}; sources: {signal['source_count']}; explicit relationship cues in displayed evidence: {signal.get('explicit_examples', 0)}; literal enrichment (descriptive): {signal.get('literal_enrichment', 0):.2f}",
                  '', 'Investigative question: ' + signal['question'],
                  'Caution: ' + signal['caution'], '']
         for i, sentence in zip(signal['evidence'], signal['sentences']):
@@ -4052,20 +4189,20 @@ def main():
         # extrapolate compliance or infer facts from unobserved entities.
         st.divider()
         st.subheader("Experimental Signal Layer · investigative indicators")
-        st.caption("A Geiger-counter-style indicator of passages worth examining. Strength reflects repeated literal vocabulary bridges across separated source stretches, NOT probability of truth, reliability, or causal significance. Signals never count as evidence-backed relationships.")
+        st.caption("A Geiger-counter-style indicator of passages worth examining. Strength ranks literal alignment, vocabulary specificity and possible relationship cues, NOT probability of truth, reliability or causality. Signals never count as evidence-backed relationships.")
         if analysis.get('signals'):
             for n, signal in enumerate(analysis['signals'], 1):
                 with st.expander(f"Signal {n}: {signal['name']} · {signal['level']}", expanded=n==1):
                     st.write(signal['question'])
-                    st.caption(f"Observed bridge sentences: {signal['bridge_sentences']}; separated stretches: {signal['separated_stretches']}; sources: {signal['source_count']}.")
+                    st.caption(f"Literal candidate passages: {signal['bridge_sentences']}; separated stretches: {signal['separated_stretches']}; sources: {signal['source_count']}; relationship cues in shown examples: {signal.get('explicit_examples', 0)}; literal enrichment (descriptive): {signal.get('literal_enrichment', 0):.2f}.")
                     st.caption(signal['caution'])
                     for i, sentence in zip(signal['evidence'], signal['sentences']):
                         p = passages[i]
-                        st.caption(f"Direct same-sentence bridge [{p.pid}]: {p.source} · {p.location}")
+                        st.caption(f"Literal anchor pair in sentence [{p.pid}]: {p.source} · {p.location}")
                         st.text(sentence)
                     evidence_view(analysis, signal['evidence'])
         else:
-            st.caption('No repeated, separated literal bridges met the exploratory criteria in this corpus.')
+            st.caption('No source-grounded literal signal qualified in this corpus.')
         st.download_button('Download signal indicators (.csv)', signal_layer_csv(analysis),
                            file_name='signalfoundry_signal_indicators.csv', mime='text/csv')
         st.divider()
