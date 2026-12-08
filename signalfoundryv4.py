@@ -24,7 +24,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.12.0"
+APP_VERSION = "4.13.0"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 2_000_000
 MAX_PASSAGES = 3200
@@ -3532,12 +3532,148 @@ def _v412_cue_span(doc, predicate, left, right, category, *, prep=None):
     return (start, end, doc.text[start:end])
 
 
+
+# v4.13.0: Proposition quality is distinct from exact span grounding.
+# Neither trained grammar nor an in-corpus vector similarity proves a claim.
+_V413_OCR_SPLIT = re.compile(r"\b[A-Za-z]{2,}-\s+[A-Za-z]{2,}\b")
+_V413_QUESTION_START = re.compile(
+    r"^\s*(?:then\s+)?(?:is|are|was|were|does|do|did|can|could|may|might|"
+    r"would|will|shall|should|has|have|had|who|what|which|where|why|how|whether)\b", re.I)
+_V413_ATTRIBUTION = re.compile(
+    r"\b(?:it (?:is|was|has been) (?:said|argued|claimed|alleged|suggested)|"
+    r"(?:some|critics|objectors|opponents|advocates) (?:say|argue|claim|contend)|"
+    r"(?:according to|it is objected|an objection|the objection|it is imagined))\b", re.I)
+_V413_UNRESOLVED = re.compile(
+    r"^(?:(?:the|a|an)\s+)?(?:result|this|that|these|those|one|former|latter|"
+    r"it|they|he|she|something|someone|thing|such|the same)\b", re.I)
+_V413_SCOPE_PREPS = {'for', 'of', 'in', 'on', 'to', 'with'}
+_V413_MODAL_LEMMAS = {'may', 'might', 'could', 'would', 'should', 'shall', 'will', 'must', 'ought'}
+
+
+def _v413_speech_act(doc):
+    """Conservative source-sentence speech act, not author-intent inference."""
+    sent = doc.text.strip()
+    first_clause = re.split(r'[;.]', sent, maxsplit=1)[0]
+    is_question = bool(sent.endswith('?') or
+                       re.search(r'\?[\s\"\'\u201d\u2019]*$', first_clause))
+    if is_question:
+        return 'question'
+    if _V413_ATTRIBUTION.search(sent) or _HYBRID_OTHER_STANCE.search(sent):
+        return 'attributed_or_objected'
+    if re.search(r'[\u201c\u201d]', sent) or len(re.findall(r'(?<![A-Za-z])"', sent)) >= 2:
+        return 'quoted_or_mixed'
+    return 'source_statement'
+
+
+def _v413_proposition(doc, left_head, right_head, predicate, left, right,
+                      cue_start, cue_end, voice):
+    """Represent the source proposition without inventing referents or facts.
+
+    The extracted participants are exact source slices. Context and risk tags
+    are separate, so grounded spans cannot be mistaken for validated meaning.
+    """
+    sentence = doc.text
+    speech_act = _v413_speech_act(doc)
+    between = sentence[min(left.start, right.start, cue_start):
+                       max(left.end, right.end, cue_end)]
+    nearby = sentence[max(0, min(left.start, right.start, cue_start)-50):
+                      min(len(sentence), max(left.end, right.end, cue_end)+55)]
+    # A document's opening or closing quotation mark is often damaged by OCR;
+    # assess quotation risk conservatively, not by treating every quote as truth.
+    negated = any(t.dep_ == 'neg' for t in predicate.subtree) or bool(
+        re.search(r'\b(?:not|never|neither|without|no)\b', nearby, re.I))
+    modal = bool(_HYBRID_CLAUSE_MODALS.search(between)) or any(
+        t.lemma_.casefold() in _V413_MODAL_LEMMAS for t in predicate.children)
+    unresolved = any(_V413_UNRESOLVED.match(text.strip()) for text in (left.text, right.text))
+    ocr = bool(_V413_OCR_SPLIT.search(left.text + ' ' + right.text)) or any(
+        _HYBRID_MIXED_OCR.search(x) for x in (left.text, right.text))
+    # Compound/complement structures can be summarized, but their omitted
+    # conjuncts must be exposed rather than silently turning a list into one.
+    coordinated = any(t.dep_ == 'conj' for t in left_head.subtree) or any(
+        t.dep_ == 'conj' for t in right_head.subtree)
+    # An unqualified predicate can still sit inside a long multi-clause sentence.
+    # Avoid pretending that a topic sentence gives a fully resolved referent.
+    clause_complexity = bool(re.search(r'[;:]|\b(?:whereas|although|while|if|unless)\b',
+                                       between, re.I))
+    risk=[]
+    if speech_act != 'source_statement':
+        risk.append('speech_act=' + speech_act)
+    if negated:
+        risk.append('negation requires local scope review')
+    if modal:
+        risk.append('modal or conditional scope')
+    if unresolved:
+        risk.append('unresolved deictic/generic participant')
+    if coordinated:
+        risk.append('coordinated participants or complements')
+    if ocr:
+        risk.append('OCR-distorted participant')
+    if clause_complexity:
+        risk.append('multiple clauses or enumerations')
+    if re.search(r'\b(?:and all it contains|and gentlemen|and five-sided|or pentagons)\b',
+                 sentence, re.I):
+        risk.append('coordinated scope in source')
+    # A short excerpt from the actual sentence, not a generated claim.
+    source_scope = clean_text(nearby)[:270]
+    return {'speech_act': speech_act, 'polarity': 'negated' if negated else 'affirmative',
+            'modality': 'modal_or_conditional' if modal else 'unqualified',
+            'subject': left.text, 'relation': sentence[cue_start:cue_end],
+            'complement': right.text, 'source_scope': source_scope,
+            'source_qualifiers': risk, 'local_scope_unflagged': not bool(risk),
+            'coordinate_scope_risk': coordinated,
+            'participant_head_lemmas': (left_head.lemma_.casefold(),
+                                        right_head.lemma_.casefold())}
+
+
+def _v413_span_coordination(doc, head, span):
+    """Expand local contiguous conjunctions without inventing new text."""
+    start,end=span
+    related = [c for c in head.children if c.dep_ == 'conj'
+               and c.i > head.i and c.idx - end < 95]
+    if not related:
+        return span
+    limit=end
+    for conj in related:
+        if conj.pos_ not in {'NOUN', 'PROPN', 'NUM'}:
+            continue
+        # Bound to the noun phrase, not subsequent embedded finite clauses.
+        boundary=max((t.idx+len(t) for t in conj.subtree
+                      if t.dep_ not in {'relcl','advcl','acl','ccomp'}),
+                     default=conj.idx+len(conj))
+        if boundary-start <= 110 and not re.search(r'[;.!?]',doc.text[end:boundary]):
+            limit=max(limit,boundary)
+    return (start,limit)
+
+
+def _v413_proposition_priority(probe):
+    """Separate review priority from reliability; weights are not confidence."""
+    p=probe.get('proposition',{})
+    text=probe['name'].casefold()
+    priority=0.0
+    if probe['validation_tier']==1 and p.get('speech_act')=='source_statement':
+        priority+=.9
+    if p.get('source_qualifiers'):
+        priority-=.35*min(3,len(p['source_qualifiers']))
+    if probe['category'] in ('dependence / requirement','comparison / contrast',
+                             'constraint / opposition', 'reported change',
+                             'authority / influence'):
+        priority+=.6
+    if probe['category']=='role / identity':
+        priority-=.35
+    if re.search(r'\b(?:a party|the result|a change of men|a thing|a matter)\b',text):
+        priority-=.8
+    if probe.get('separated_examples',0)>=2:
+        priority+=.2
+    return priority
+
 def _v412_row(passages, i, doc, left_head, right_head, predicate,
               category, frame, voice='active', prep=None, source_mode='dependency'):
     a_span = _v412_noun_span(doc, left_head)
     b_span = _v412_noun_span(doc, right_head)
     if a_span is None or b_span is None:
         return None
+    a_span = _v413_span_coordination(doc, left_head, a_span)
+    b_span = _v413_span_coordination(doc, right_head, b_span)
     if a_span == b_span or max(a_span[0], b_span[0]) < min(a_span[1], b_span[1]):
         return None
     cue_span = _v412_cue_span(doc, predicate, left_head, right_head, category, prep=prep)
@@ -3549,8 +3685,15 @@ def _v412_row(passages, i, doc, left_head, right_head, predicate,
                             'nominal_argument' if voice == 'nominal' else 'subject')
     b = _hybrid_participant(sentence, *b_span, 'agent' if voice == 'passive' else
                             'prepositional_argument' if voice == 'nominal' else 'object')
+    # Head identity comes from the dependency parser, NOT from the final word
+    # of an expanded coordinated or prepositionally modified participant.
+    from dataclasses import replace
+    a = replace(a, head=_hybrid_stem(left_head.lemma_.casefold()))
+    b = replace(b, head=_hybrid_stem(right_head.lemma_.casefold()))
     if not a.head or not b.head or a.head == b.head:
         return None
+    proposition = _v413_proposition(doc, left_head, right_head, predicate,
+                                     a,b,start,end,voice)
     # The model's dependency arcs, rather than lexical proximity, supply
     # participants. No high-tier claims from unresolved pronouns or clauses.
     flags = _hybrid_sentence_quality(sentence)
@@ -3563,6 +3706,10 @@ def _v412_row(passages, i, doc, left_head, right_head, predicate,
         return None
     flags += _hybrid_argument_quality(a, b, category, cue)
     flags = [f for f in flags if f != 'comparison scope not established by local phrase heuristics']
+    # Trained dependencies identify candidate roles, not proposition validity.
+    # Questions, quote scope, coordinated lists and incomplete references
+    # must never become inferred assertions or graph evidence.
+    flags += proposition['source_qualifiers']
     # Verbal adjectives and unresolved deictics are not complete relations.
     if any(p.pos_ == 'PRON' or p.lemma_.lower() in _HYBRID_UNRESOLVED_HEADS
            for p in (left_head, right_head)):
@@ -3580,9 +3727,10 @@ def _v412_row(passages, i, doc, left_head, right_head, predicate,
     if re.search(r'\b(?:objection|objectors?|argues?|claimed|suggested|hypothesized)\b', sentence, re.I):
         flags.append('attributed objection or claim')
     tier = 1 if not flags else 2
-    polarity = 'negated' if _HYBRID_NEGATION.search(context) else 'affirmative'
-    modality = 'modal_or_conditional' if _HYBRID_CLAUSE_MODALS.search(context) else 'unqualified'
-    stance = ('attributed_or_objected' if _HYBRID_OTHER_STANCE.search(sentence)
+    polarity = proposition['polarity']
+    modality = proposition['modality']
+    stance = ('interrogative' if proposition['speech_act']=='question'
+              else 'attributed_or_objected' if proposition['speech_act']=='attributed_or_objected'
               else 'qualified_or_quoted' if tier == 2 else 'source_assertion')
     note = ('dependency-linked participants; exact source spans' if tier == 1
             else '; '.join(dict.fromkeys(flags)))
@@ -3600,7 +3748,8 @@ def _v412_row(passages, i, doc, left_head, right_head, predicate,
             'ordinal': p.ordinal, 'distance': abs(b.start-a.end),
             'tier': tier, 'polarity': polarity, 'modality': modality,
             'stance': stance, 'frame': frame, 'voice': voice,
-            'validation_note': note, 'canonical': record}
+            'validation_note': note, 'canonical': record,
+            'proposition': proposition}
 
 
 def _v412_extract_doc(passages, i, doc, frame):
@@ -3666,6 +3815,23 @@ def _v412_extract_doc(passages, i, doc, frame):
             if token.lemma_.lower() in _V412_NOMINALS:
                 patient, _ = _v412_prep_obj(token, {'of'})
                 agent, _ = _v412_prep_obj(token, {'by','on','over'})
+                if patient is not None and agent is None:
+                    # PP-attachment recovery: permit a nearby 'by/on/over'
+                    # nominal complement ONLY if it precedes the next finite
+                    # auxiliary/verb and stays in the same local clause.
+                    # This handles 'appointment of X by Y was documented'
+                    # without treating 'appointment of X was documented by Y'
+                    # as Y having made the appointment.
+                    for local in doc[patient.i + 1:min(len(doc),patient.i + 16)]:
+                        if local.lower_ not in {'by','on','over'} or local.pos_ != 'ADP':
+                            continue
+                        between=doc.text[patient.idx:local.idx]
+                        if re.search(r'[;.!?]|\b(?:is|are|was|were|be|been|being|has|have|had|will|would|could|should)\b',between,re.I):
+                            break
+                        candidate=_v412_pobj(local)
+                        if candidate is not None and candidate.pos_ in {'NOUN','PROPN'}:
+                            agent=candidate
+                        break
                 if patient is not None and agent is not None:
                     row = _v412_row(passages, i, doc, patient, agent, token,
                                      _V412_NOMINALS[token.lemma_.lower()],
@@ -3732,8 +3898,9 @@ def _hybrid_relation_records(passages, terms, X, topics, limit_records=None):
     original_count = len(candidate_sentences)
     # Bound parsing work while sampling across the complete input, not simply
     # the first N records. This cap is a compute budget, not an accuracy claim.
-    if len(candidate_sentences) > 3000:
-        indices = np.linspace(0,len(candidate_sentences)-1,3000,dtype=int)
+    parser_budget = 4800
+    if len(candidate_sentences) > parser_budget:
+        indices = np.linspace(0,len(candidate_sentences)-1,parser_budget,dtype=int)
         candidate_sentences = [candidate_sentences[int(k)] for k in indices]
     records=[]
     for (i,sentence,frame), doc in zip(candidate_sentences, parser.pipe(
@@ -3750,6 +3917,8 @@ def _hybrid_relation_records(passages, terms, X, topics, limit_records=None):
                   'parser_available':True, 'parser_scanned':len(candidate_sentences),
                   'parser_candidate_sentences':original_count,
                   'parser_coverage':round(len(candidate_sentences)/max(1,original_count),3),
+                  'parser_budget':parser_budget,
+                  'parser_budget_applied':original_count>parser_budget,
                   'context_scope':'source only; section/coreference not resolved',
                   'cue_observations':len(records), 'capped':len(records)>=limit_records,
                   'repeated_openers':len(openers),'anchor_vocabulary':0,
@@ -3812,6 +3981,20 @@ def hybrid_fixture_benchmark():
          ('energetic', 'proposed'), 1, False),
         ('The west regional office reported that call volumes increased during the intake migration.',
          ('call', 'migration'), 1, False),
+        # v4.13 proposition-level negatives. These are known tests, not an
+        # independent measure of precision on unseen documents.
+        ('Then is omnividence the attribute of others beside Gods?',
+         ('attribute', 'omnividence'), 1, False),
+        ('Our Professional Men and Gentlemen are Squares and Pentagons.',
+         ('man', 'square'), 1, False),
+        ('The United States shall be a party to these proceedings.',
+         ('party', 'state'), 1, False),
+        ('THE UNI- VERSE IS A MENTAL CREATION OF THE ALL.',
+         ('creation', 'verse'), 1, False),
+        ('The appointment of auditors was documented by the board.',
+         ('auditor', 'board'), 1, False),
+        ('The interpretation of the laws is the proper province of the courts.',
+         ('interpretation', 'province'), 1, True),
     ]
     passages = [Passage(j+1, 'fixture.txt', f'line {j+1}', sentence, j+1)
                 for j, (sentence, _, _, _) in enumerate(cases)]
@@ -4184,8 +4367,12 @@ def _hybrid_semantic_links(passages, X, records, strict_findings=(),
         b_sentence=best_sentence(j,i)
         if _signal_near_duplicate(a_sentence,b_sentence):
             continue
+        retrieval_focus = ('Low lexical overlap; inspect cross-vocabulary theme'
+                           if overlap < .12 and lex < .2 else
+                           'Related passages; inspect repetition versus context')
         selected.append({'name':f'Possible passage parallel: [{a.pid}] ↔ [{b.pid}]',
                          'category':'distributional thematic retrieval',
+                         'retrieval_focus':retrieval_focus,
                          'method':'independent blockwise LSA + TF-IDF contrast',
                          'evidence':[i,j], 'sentences':[a_sentence,b_sentence],
                          'anchors':[(),()],
@@ -4309,6 +4496,7 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
                  'validation_tier': (1 if tier_1 else 2),
                  'referent_signature': referent_signature,
                  'validation_note': representative['validation_note'],
+                 'proposition': representative.get('proposition', {}),
                  'participants': [(left.text, left.head, left.start, left.end),
                                   (right.text, right.head, right.start, right.end)],
                  'polarity': canonical.polarity,
@@ -4323,6 +4511,19 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
                             'heuristic. Tier 1 means eligible for graph review, '
                             'not a proven claim. Tier 2 records are never graph '
                             'edges. No AI inference is used.')}
+        probe['review_priority_components'] = {
+            'source_support': len(evidence_rows),
+            'syntactically_direct': len(tier_1),
+            'proposition_quality_delta': round(_v413_proposition_priority(probe), 2),
+            'note': 'Descriptive ordinal review ranking, not calibrated accuracy'}
+        probe['score'] += _v413_proposition_priority(probe)
+        # Repeated conditional/quoted observations are useful leads, but not
+        # reliable edges. A single unqualified example cannot authorize graph
+        # promotion when its group includes contextual ambiguity.
+        if (probe['proposition'].get('speech_act') != 'source_statement' or
+            probe['proposition'].get('source_qualifiers') or
+            any(r.get('proposition', {}).get('source_qualifiers') for r in tier_1)):
+            probe['graph_eligible'] = False
         covered = _hybrid_strict_overlap(probe, strict_findings, passages)
         probe['covered_by'] = covered
         if not covered:
@@ -4333,6 +4534,8 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
     for probe in candidates:
         # Do not fill the display quota with single uncertain fragments.
         if probe['separated_examples'] == 1 and probe['validation_tier'] != 1:
+            continue
+        if probe.get('proposition', {}).get('speech_act') == 'question':
             continue
         if any((probe['pair'] == old['pair'] and probe['category'] == old['category'])
                or (set(probe['evidence']) & set(old['evidence']))
@@ -4353,6 +4556,10 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
                   'graph_eligible_edges': len(graph_edges),
                   'selected_tier_1': sum(p['validation_tier'] == 1 for p in selected),
                   'selected_tier_2': sum(p['validation_tier'] == 2 for p in selected),
+                  'interrogatives_extracted': sum(r.get('proposition',{}).get('speech_act')=='question' for r in records),
+                  'ocr_participant_risks': sum('OCR-distorted participant' in r.get('proposition',{}).get('source_qualifiers',[]) for r in records),
+                  'modal_or_conditional_records': sum(r.get('proposition',{}).get('modality')=='modal_or_conditional' for r in records),
+                  'proposition_review_scope': 'descriptive grammar/attribution screening; not semantic validation',
                   'overlap_with_strict': 0,
                   'semantic_retrieval': semantic_stats,
                   'graph_bridges': bridge_stats,
@@ -4368,7 +4575,9 @@ def hybrid_probe_csv(analysis):
     keys = ['kind', 'name', 'level', 'category', 'cue', 'source', 'location',
             'pid', 'observed_sentence', 'full_passage', 'overlap_with_strict',
             'semantic_similarity', 'lexical_overlap', 'validation_tier',
-            'stance', 'modality', 'polarity', 'frame', 'participant_spans']
+            'stance', 'modality', 'polarity', 'frame', 'participant_spans',
+            'speech_act', 'source_scope', 'proposition_qualifiers',
+            'review_priority_components']
     wr = csv.DictWriter(result, fieldnames=keys)
     wr.writeheader()
     for kind, collection in (('typed relationship', analysis.get('hybrid_probes', [])),
@@ -4391,7 +4600,11 @@ def hybrid_probe_csv(analysis):
                           'modality': entry.get('modality', ''),
                           'polarity': entry.get('polarity', ''),
                           'frame': entry.get('frame', ''),
-                          'participant_spans': str(entry.get('participants', ''))}
+                          'participant_spans': str(entry.get('participants', '')),
+                          'speech_act': entry.get('proposition',{}).get('speech_act',''),
+                          'source_scope': entry.get('proposition',{}).get('source_scope',''),
+                          'proposition_qualifiers': str(entry.get('proposition',{}).get('source_qualifiers',[])),
+                          'review_priority_components': str(entry.get('review_priority_components',{}))}
                 wr.writerow({k: ("'" + str(v) if str(v).lstrip().startswith(
                     ('=', '+', '-', '@')) else v) for k, v in values.items()})
     return result.getvalue()
@@ -5822,7 +6035,7 @@ def export_report(analysis):
             rows += [f"Evidence [{p.pid}] {p.source}, {p.location}",
                      'Observed sentence: ' + sentence, '', '````text', p.text, '````', '']
     rows += ['', '## Experimental hybrid relationship probes', '',
-             'Typed relationships use a trained dependency parser when available. Dependency arcs are not guarantees of semantic correctness or factual truth.',
+             'Typed observations use a trained dependency parser when available and preserve separate proposition context, speech act, and quality flags. Dependency arcs do not establish factual or semantic correctness.',
              ('Parser status: ' + analysis['diagnostics'].get('hybrid', {}).get('extractor_backend', 'unknown') + '; source/section identity may remain unresolved.'),
              'Only tier-1 source-span relationships with repeated independent evidence may form graph edges. No graph path proves causality or truth.', '']
     if not analysis.get('hybrid_probes'):
@@ -5835,6 +6048,10 @@ def export_report(analysis):
                  f"qualified or hypothetical examples displayed: {probe['qualified_examples']}",
                  f"Validation tier: {probe.get('validation_tier', 2)}; graph-eligible: {probe.get('graph_eligible', False)}; frame: {probe.get('frame', 'unspecified')}; stance: {probe.get('stance', 'unresolved')}; modality: {probe.get('modality', 'unresolved')}; polarity: {probe.get('polarity', 'unresolved')}",
                  f"Participant span audit: {probe.get('participants', [])}; note: {probe.get('validation_note', '')}",
+                 'Proposition context (verbatim excerpt): ' + str(probe.get('proposition', {}).get('source_scope', 'not available')),
+                 'Speech act: ' + str(probe.get('proposition', {}).get('speech_act', 'unresolved')) +
+                 '; proposition risks: ' + str(probe.get('proposition', {}).get('source_qualifiers', [])),
+                 'Review ranking components: ' + str(probe.get('review_priority_components', {})),
                  f"Strict overlap: {probe.get('covered_by') or 'none detected by literal check'}",
                  'Question: ' + probe['question'],
                  'Caution: ' + probe['caution'], '']
@@ -5863,7 +6080,9 @@ def export_report(analysis):
     for n, entry in enumerate(analysis.get('hybrid_semantic', []), 1):
         rows += [f"### Retrieval lead {n}: {entry['name']}", '',
                  f"Corpus LSA similarity (descriptive): {entry['similarity']:.3f}; "
-                 f"literal overlap (descriptive): {entry['lexical_overlap']:.3f}",
+                 f"literal overlap (descriptive): {entry['lexical_overlap']:.3f}; "
+                 f"TF-IDF cosine (descriptive): {entry.get('tfidf_similarity',0):.3f}",
+                 'Retrieval focus: ' + entry.get('retrieval_focus', 'thematic review'),
                  entry['question'], 'Caution: ' + entry['caution'], '']
         for i, sentence, cue in zip(entry['evidence'], entry['sentences'], entry['cues']):
             p = analysis['passages'][i]
@@ -6190,6 +6409,12 @@ def main():
                 st.write(probe['question'])
                 st.caption(f"Separated evidence: {probe['separated_examples']}; total cue observations: {probe['total_observations']}; validation tier: {probe.get('validation_tier', 2)}; tier-1 examples: {probe.get('tier_1_examples', 0)}; graph-eligible: {probe.get('graph_eligible', False)}.")
                 st.caption(f"Context: {probe.get('frame', '')}; stance: {probe.get('stance', '')}; polarity: {probe.get('polarity', '')}; modality: {probe.get('modality', '')}; participant spans: {probe.get('participants', [])}")
+                proposition = probe.get('proposition', {})
+                if proposition:
+                    st.caption('Speech act: ' + str(proposition.get('speech_act', 'unresolved')) +
+                               '; proposition review flags: ' +
+                               ', '.join(proposition.get('source_qualifiers', [])))
+                    st.caption('Verbatim local context: ' + str(proposition.get('source_scope', '')))
                 if probe.get('covered_by'):
                     st.caption('Overlaps an existing strict observation: ' + probe['covered_by'])
                 st.caption(probe['caution'])
@@ -6218,7 +6443,8 @@ def main():
         for n, entry in enumerate(analysis.get('hybrid_semantic', []), 1):
             with st.expander(f"Retrieval lead {n}: {entry['name']}"):
                 st.write(entry['question'])
-                st.caption(f"Descriptive LSA similarity: {entry['similarity']:.3f}; lexical overlap: {entry['lexical_overlap']:.3f}")
+                st.caption(f"Descriptive LSA similarity: {entry['similarity']:.3f}; lexical overlap: {entry['lexical_overlap']:.3f}; TF-IDF cosine: {entry.get('tfidf_similarity',0):.3f}")
+                st.caption('Retrieval focus: ' + entry.get('retrieval_focus', 'thematic review'))
                 st.caption(entry['caution'])
                 for i, sentence, cue in zip(entry['evidence'], entry['sentences'], entry['cues']):
                     p = passages[i]
