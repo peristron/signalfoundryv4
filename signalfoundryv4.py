@@ -23,7 +23,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.9.1"
+APP_VERSION = "4.9.2"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 2_000_000
 MAX_PASSAGES = 3200
@@ -2298,6 +2298,102 @@ def _signal_sentence_bridge(text, left, right):
     return ''
 
 
+def _signal_repeated_openers(passages):
+    """Find recurring editorial prefixes ending in ':', without title/genre lists.
+
+    A long prefix present in at least three different records is treated as
+    repeated framing rather than evidence for the Signal Layer. Source text,
+    strict findings and citations remain untouched.
+    """
+    counts = Counter()
+    for passage in passages:
+        found = set()
+        for sentence in _sentences(passage.text):
+            head = re.match(r'^([^:]{20,110}):\s+(?=\S)', sentence)
+            if head and 5 <= len(head.group(1).split()) <= 22:
+                found.add(clean_text(head.group(1)).lower() + ':')
+        counts.update(found)
+    return {head for head, count in counts.items() if count >= 3}
+
+
+def _signal_without_openers(sentence, openers):
+    """Remove only a detected recurring prefix, not original text or evidence."""
+    text = sentence.strip()
+    for header in sorted(openers, key=len, reverse=True):
+        if text.lower().startswith(header):
+            return text[len(header):].strip()
+    return text
+
+
+def _signal_near_duplicate(a, b):
+    """Near-identical evidence sentences must not count as independent support."""
+    def shingles(text):
+        words = re.findall(r'[a-z0-9]+', text.lower())
+        if len(words) < 7:
+            return set()
+        return set(zip(words, words[1:], words[2:], words[3:], words[4:]))
+    x, y = shingles(a), shingles(b)
+    return bool(x and y and len(x & y) / len(x | y) >= .60)
+
+
+def _signal_anchor_head(label):
+    """Simple literal head for a previously explicit chain, not a semantic synonym."""
+    words = re.findall(r'[a-z]+', label.lower())
+    return words[-1] if words else ''
+
+
+def _signal_covered_by_strict(signal, findings, passages):
+    """Identify observable overlap with established findings (not inferred meaning)."""
+    a, b = map(_signal_anchor_head, signal['display_anchors'])
+    for finding in findings:
+        if finding['kind'] in ('Evidence connection', 'Unusual language'):
+            continue
+        # The same source evidence already gives an explicit relation.
+        for idx in finding.get('evidence', []):
+            if 0 <= idx < len(passages):
+                text = passages[idx].text
+                if _signal_term_present(text, a) and _signal_term_present(text, b):
+                    return finding['title']
+        # A chain may rest on different paragraphs while repeating its
+        # literal object/subject bridge in the Signal Layer evidence.
+        for link in finding.get('chain_details', []):
+            x = _signal_anchor_head(str(link.get('subject', '')))
+            y = _signal_anchor_head(str(link.get('object', '')))
+            if x and y and {x, y} == {a, b}:
+                return finding['title']
+    return ''
+
+
+def _signal_finalize_candidates(signals, findings, passages, max_signals=4):
+    """Rank distinct discoveries first; retain covered signals as last-resort leads."""
+    for signal in signals:
+        covered = _signal_covered_by_strict(signal, findings, passages)
+        signal['covered_by'] = covered
+        signal['already_covered'] = bool(covered)
+        if covered:
+            signal['novelty'] = 'Already covered by strict finding'
+            signal['question'] += ' This link also appears in an established source-backed finding.'
+        signal['ranking_note'] = ('Evidence strength reflects observed source support; '
+                                  'novelty reflects distributional distinctiveness, '
+                                  'not historical originality or semantic novelty.')
+    signals.sort(key=lambda x: (bool(x.get('already_covered')),
+                                -x['level_rank'],
+                                -x.get('novelty_rank', 0),
+                                -x['signal_score'], x['name']))
+    selected = []
+    for candidate in signals:
+        # A repeated headline or near-identical evidence is not a second find.
+        if any(candidate['name'] == prev['name'] for prev in selected):
+            continue
+        if any(len(set(candidate['evidence']) & set(prev['evidence'])) >= 2
+               for prev in selected):
+            continue
+        selected.append(candidate)
+        if len(selected) >= max_signals:
+            break
+    return selected
+
+
 def _signal_best_match(sentence, left, right, df, size):
     """Find a literal anchor pair in this very sentence and grade its specificity."""
     la = [x for x in left if _signal_term_present(sentence, x)]
@@ -2343,11 +2439,16 @@ def exploratory_signal_layer(passages, topics, topic_pairs, norm_w,
     not a probability or assertion of semantic truth.
     """
     size = len(passages)
+    repeated_openers = _signal_repeated_openers(passages)
+    # Only the Signal Layer uses these cleaned strings. Verbatim citations and
+    # every other detector continue to use the untouched original passages.
+    signal_texts = [" ".join(_signal_without_openers(sentence, repeated_openers)
+                             for sentence in _sentences(p.text)) for p in passages]
     # Only the small set of NMF top terms needs document-frequency measurement.
     vocab = {str(t).lower().strip() for topic in topics for t in topic['terms'][:7]}
     df = Counter()
-    for passage in passages:
-        value = passage.text.lower()
+    for value in signal_texts:
+        value = value.lower()
         for term in vocab:
             if _signal_term_present(value, term):
                 df[term] += 1
@@ -2368,7 +2469,10 @@ def exploratory_signal_layer(passages, topics, topic_pairs, norm_w,
         # a global minimum of three NMF co-activations.
         for i in pair['eligible']:
             best = None
-            for sentence in _sentences(passages[i].text):
+            for original_sentence in _sentences(passages[i].text):
+                sentence = _signal_without_openers(original_sentence, repeated_openers)
+                if not sentence:
+                    continue
                 match = _signal_best_match(sentence, left, right, df, size)
                 if match and (best is None or match['quality'] > best[2]['quality']):
                     best = (i, sentence, match)
@@ -2418,7 +2522,8 @@ def exploratory_signal_layer(passages, topics, topic_pairs, norm_w,
                    abs(passages[j].ordinal-passages[i].ordinal) <= 3
                    for j, _, _ in evidence):
                 continue
-            if any(fingerprint(sentence) == fingerprint(old) for _, old, _ in evidence):
+            if any(fingerprint(sentence) == fingerprint(old) or _signal_near_duplicate(sentence, old)
+                   for _, old, _ in evidence):
                 continue
             evidence.append((i, sentence, match))
             if len(evidence) >= 3:
@@ -2430,10 +2535,26 @@ def exploratory_signal_layer(passages, topics, topic_pairs, norm_w,
         avg_specificity = sum(m['specificity'] for _, _, m in evidence) / len(evidence)
         # Independent *literal* prevalence for the displayed headline anchors,
         # not the compositional NMF activation lift. This is descriptive only.
-        n_both = sum(1 for p in passages if _signal_term_present(p.text, lead_pair[0])
-                     and _signal_term_present(p.text, lead_pair[1]))
+        n_both = sum(1 for text in signal_texts if _signal_term_present(text, lead_pair[0])
+                     and _signal_term_present(text, lead_pair[1]))
         expected = df[lead_pair[0]] * df[lead_pair[1]] / max(size, 1)
         enrichment = n_both / expected if expected else 0.0
+        # Smoothed mutual information is a distinctiveness descriptor, not a
+        # statistical significance test. The additive floor limits rare-pair
+        # inflation; a one-off pair cannot receive a high novelty label.
+        smoothed_pmi = math.log((n_both + .5) / (expected + .5)) if expected else 0.0
+        if len(eligible) < 2:
+            novelty = 'Limited evidence for distinctiveness'
+            novelty_rank = 0
+        elif smoothed_pmi >= .9:
+            novelty = 'Distinctive within this corpus'
+            novelty_rank = 2
+        elif smoothed_pmi >= .25:
+            novelty = 'Somewhat distinctive within this corpus'
+            novelty_rank = 1
+        else:
+            novelty = 'Common association within this corpus'
+            novelty_rank = 0
         # Strong labels need more than frequent repetition: precise vocabulary,
         # direct relationship evidence, and separated examples are all required.
         if (len(evidence) >= 2 and matched_stretches >= 3 and
@@ -2456,6 +2577,8 @@ def exploratory_signal_layer(passages, topics, topic_pairs, norm_w,
                  + .35 * min(max(enrichment-1, 0), 2))
         shortlist.append({
             'name': f'{lead_pair[0]} ↔ {lead_pair[1]}',
+            'novelty': novelty, 'novelty_rank': novelty_rank,
+            'smoothed_pmi': round(smoothed_pmi, 2),
             'level': level, 'level_rank': strength_rank, 'signal_score': score,
             'source_count': len({passages[i].source for i, _, _ in eligible}),
             'bridge_sentences': len(eligible),
@@ -2494,6 +2617,7 @@ def exploratory_signal_layer(passages, topics, topic_pairs, norm_w,
         'qualified_bridge_pairs': seen_pairs,
         'note': 'A qualified pair has >=1 literal match; its selected headline can have fewer matches.',
         'displayed_signals': len(chosen),
+        'repeated_openers_excluded': len(repeated_openers),
         'scope': 'literal sentence-aligned anchors from NMF-retrieved topic pairs; not a census',
         'strength': 'ordinal evidence-review priority; no calibrated probabilities',
     }
@@ -2504,7 +2628,8 @@ def signal_layer_csv(analysis):
     out = io.StringIO(newline='')
     fields = ['signal', 'strength', 'bridge_sentences', 'separated_stretches',
               'source_count', 'literal_enrichment', 'explicit_examples',
-              'directed_examples', 'source', 'location', 'pid', 'sentence', 'passage']
+              'directed_examples', 'novelty', 'smoothed_pmi', 'already_covered',
+              'covered_by', 'source', 'location', 'pid', 'sentence', 'passage']
     writer = csv.DictWriter(out, fieldnames=fields)
     writer.writeheader()
     for signal in analysis.get('signals', []):
@@ -2517,6 +2642,10 @@ def signal_layer_csv(analysis):
                    'literal_enrichment':signal.get('literal_enrichment', 0),
                    'explicit_examples':signal.get('explicit_examples', 0),
                    'directed_examples':signal.get('directed_examples', 0),
+                   'novelty':signal.get('novelty', ''),
+                   'smoothed_pmi':signal.get('smoothed_pmi', 0),
+                   'already_covered':signal.get('already_covered', False),
+                   'covered_by':signal.get('covered_by', ''),
                    'source':passage.source,
                    'location':passage.location, 'pid':passage.pid,
                    'sentence':sentence, 'passage':passage.text}
@@ -2614,7 +2743,8 @@ def build_analysis(passages, profile):
                          (1.0 + 0.07 * min(unique_sources - 1, 4)))
         candidates.append(pair)
     candidates.sort(key=lambda x: x["score"], reverse=True)
-    signals, signal_stats = exploratory_signal_layer(passages, topics, pairs, norm_w)
+    signals, signal_stats = exploratory_signal_layer(passages, topics, pairs, norm_w,
+                                                      max_signals=12)
     # Discourse observations are promoted only with multiple separated examples.
     # Preserve the existing topic and framing leads as independent baselines.
     # Older NMF/cue-only discourse scanner is retained for compatibility,
@@ -2723,6 +2853,14 @@ def build_analysis(passages, profile):
                          "evidence": [i], "source_count": 1, "strength": .25,
                          "caution": "Lexical unusualness alone does not establish importance."})
 
+    # Annotate overlap after strict findings exist, before final signal display.
+    signals = _signal_finalize_candidates(signals, findings, passages, max_signals=4)
+    signal_stats['displayed_signals'] = len(signals)
+    signal_stats['displayed_already_covered'] = sum(s.get('already_covered', False)
+                                                   for s in signals)
+    signal_stats['selected_stronger'] = sum(s['level_rank'] == 3 for s in signals)
+    signal_stats['selected_developing'] = sum(s['level_rank'] == 2 for s in signals)
+    signal_stats['selected_exploratory'] = sum(s['level_rank'] == 1 for s in signals)
     # Every topic pair remains visible in diagnostic screening, including
     # rejected, deferred, and selected pairs. No hidden significance gate.
     pair_rows = []
@@ -3889,6 +4027,8 @@ def export_report(analysis):
     for n, signal in enumerate(analysis.get('signals', []), 1):
         rows += [f"### Signal {n}: {signal['name']}", '',
                  f"Strength: {signal['level']}",
+                 f"Corpus distinctiveness: {signal.get('novelty', 'Not assessed')}; smoothed PMI (descriptive): {signal.get('smoothed_pmi', 0):.2f}",
+                 (f"Existing finding overlap: {signal['covered_by']}" if signal.get('covered_by') else 'Existing finding overlap: none identified by literal checks'),
                  f"Literal candidate passages: {signal['bridge_sentences']}; separated stretches: {signal['separated_stretches']}; sources: {signal['source_count']}; explicit relationship cues in displayed evidence: {signal.get('explicit_examples', 0)}; literal enrichment (descriptive): {signal.get('literal_enrichment', 0):.2f}",
                  '', 'Investigative question: ' + signal['question'],
                  'Caution: ' + signal['caution'], '']
