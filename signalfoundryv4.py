@@ -24,7 +24,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.11.2"
+APP_VERSION = "4.12.0"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 2_000_000
 MAX_PASSAGES = 3200
@@ -3258,7 +3258,7 @@ def _hybrid_make_row(passages, i, sentence, clause, start_offset, cue_start,
             'validation_note': note, 'canonical': record}
 
 
-def _hybrid_relation_records(passages, terms, X, topics, limit_records=None):
+def _hybrid_relation_records_heuristic(passages, terms, X, topics, limit_records=None):
     """Extraction-first, span-grounded, clause-aware observations.
 
     Corpus vocabulary is diagnostic only; no NMF or TF-IDF term is allowed to
@@ -3405,6 +3405,358 @@ def _hybrid_relation_records(passages, terms, X, topics, limit_records=None):
 
 
 
+# v4.12.0: independent syntactic extractor. A pretrained dependency parser is
+# installed with requirements.txt; no network request occurs inside the app.
+# If the model is unavailable, the legacy observations remain review-only.
+# This design replaces proximity-as-grammar with actual dependency arcs while
+# keeping all original source spans and the strict detector pipeline intact.
+
+@lru_cache(maxsize=1)
+def _hybrid_dependency_model():
+    try:
+        import spacy
+        nlp = spacy.load('en_core_web_sm', disable=['ner'])
+        if not nlp.has_pipe('parser'):
+            return None
+        return nlp
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+_V412_VERBS = {
+    'regulate': 'authority / influence', 'control': 'authority / influence',
+    'appoint': 'authority / influence', 'nominate': 'authority / influence',
+    'approve': 'authority / influence', 'authorize': 'authority / influence',
+    'govern': 'authority / influence', 'delegate': 'authority / influence',
+    'influence': 'authority / influence', 'empower': 'authority / influence',
+    'require': 'dependence / requirement', 'depend': 'dependence / requirement',
+    'rely': 'dependence / requirement', 'prevent': 'constraint / opposition',
+    'restrict': 'constraint / opposition', 'prohibit': 'constraint / opposition',
+    'exclude': 'constraint / opposition', 'oppose': 'constraint / opposition',
+    'create': 'source-described consequence', 'produce': 'source-described consequence',
+    'cause': 'source-described consequence', 'contribute': 'source-described consequence',
+    'result': 'source-described consequence', 'support': 'reported support / evidence',
+    'corroborate': 'reported support / evidence', 'confirm': 'reported support / evidence',
+    'demonstrate': 'reported support / evidence', 'replace': 'reported change',
+    'increase': 'reported change', 'decrease': 'reported change',
+    'differ': 'comparison / contrast', 'compare': 'comparison / contrast',
+    'serve': 'role / identity', 'function': 'role / identity',
+    'act': 'role / identity',
+}
+_V412_NOMINALS = {
+    'appointment': 'authority / influence', 'nomination': 'authority / influence',
+    'dependence': 'dependence / requirement', 'influence': 'authority / influence',
+}
+_V412_OBJECT_DEPS = {'dobj', 'obj', 'attr', 'oprd', 'acomp', 'dative'}
+_V412_SUBJECT_DEPS = {'nsubj', 'nsubjpass', 'csubj', 'csubjpass'}
+_V412_QUALIFIER = re.compile(r'\b(?:not|never|no|if|unless|may|might|should|would|could|suppose|hypothetical)\b', re.I)
+_V412_COPULAR = {'be', 'become', 'remain'}
+_V412_FRAME_WARNING = 'essay or speaker scope unresolved; source-only frame'
+
+
+def _v412_pobj(prep):
+    if prep is None:
+        return None
+    return next((c for c in prep.children if c.dep_ in ('pobj', 'obj', 'pcomp')),
+                None)
+
+
+def _v412_child(token, deps):
+    return next((c for c in token.children if c.dep_ in deps), None)
+
+
+def _v412_prep_obj(token, labels):
+    for c in token.children:
+        if c.dep_ in {'prep', 'agent'} and c.lower_ in labels:
+            target = _v412_pobj(c)
+            if target is not None:
+                return target, c
+    return None, None
+
+
+def _v412_noun_span(doc, head):
+    """Return a bounded, contiguous noun chunk including local 'of' modifiers.
+
+    The parser nominates the head and the noun chunk defines the span. We do
+    not reach across relative/finite clauses or import ungrounded antecedents.
+    """
+    if head is None or head.pos_ not in {'NOUN', 'PROPN', 'PRON', 'NUM'}:
+        return None
+    chunk = None
+    for cand in doc.noun_chunks:
+        if cand.start <= head.i < cand.end and cand.root == head:
+            chunk = cand
+            break
+    if chunk is None:
+        left, right = head.i, head.i + 1
+        for c in head.lefts:
+            if c.dep_ in {'det', 'amod', 'compound', 'nummod', 'poss'} and c.i < left:
+                left = c.i
+        chunk = doc[left:right]
+    start, end = chunk.start_char, chunk.end_char
+    # Keep a single attached 'of' PP in the label, not as an additional
+    # participant. E.g., 'court of impeachments' and 'Mental Creation of THE ALL'.
+    prep, _ = _v412_prep_obj(head, {'of'})
+    if prep is not None and prep.idx >= end and prep.idx - end <= 8:
+        right_edge = max((w.idx + len(w) for w in prep.subtree), default=end)
+        if right_edge - start <= 105:
+            end = right_edge
+    if not 0 <= start < end <= len(doc.text):
+        return None
+    phrase = doc.text[start:end]
+    if len(phrase) > 110 or len(phrase.split()) > 14:
+        return None
+    if re.search(r'[;.!?]|\b(?:which|who|whereas|although|because)\b', phrase, re.I):
+        return None
+    if _HYBRID_TRAILING_FUNCTION.search(phrase):
+        return None
+    return start, end
+
+
+def _v412_cue_span(doc, predicate, left, right, category, *, prep=None):
+    """Choose exact textual cue, never a fabricated verbatim predicate."""
+    if predicate is None:
+        return None
+    if prep is not None:
+        start = predicate.idx
+        end = prep.idx + len(prep)
+    elif category == 'role / identity' and predicate.pos_ in {'NOUN', 'PROPN'}:
+        cop = _v412_child(predicate, {'cop'})
+        if cop is None:
+            return None
+        start, end = cop.idx, predicate.idx
+    else:
+        start, end = predicate.idx, predicate.idx + len(predicate)
+    if not (0 <= start < end <= len(doc.text)) or end - start > 55:
+        return None
+    return (start, end, doc.text[start:end])
+
+
+def _v412_row(passages, i, doc, left_head, right_head, predicate,
+              category, frame, voice='active', prep=None, source_mode='dependency'):
+    a_span = _v412_noun_span(doc, left_head)
+    b_span = _v412_noun_span(doc, right_head)
+    if a_span is None or b_span is None:
+        return None
+    if a_span == b_span or max(a_span[0], b_span[0]) < min(a_span[1], b_span[1]):
+        return None
+    cue_span = _v412_cue_span(doc, predicate, left_head, right_head, category, prep=prep)
+    if cue_span is None:
+        return None
+    start, end, cue = cue_span
+    sentence = doc.text
+    a = _hybrid_participant(sentence, *a_span, 'patient' if voice == 'passive' else
+                            'nominal_argument' if voice == 'nominal' else 'subject')
+    b = _hybrid_participant(sentence, *b_span, 'agent' if voice == 'passive' else
+                            'prepositional_argument' if voice == 'nominal' else 'object')
+    if not a.head or not b.head or a.head == b.head:
+        return None
+    # The model's dependency arcs, rather than lexical proximity, supply
+    # participants. No high-tier claims from unresolved pronouns or clauses.
+    flags = _hybrid_sentence_quality(sentence)
+    if 'intrusive page number/header' in flags:
+        if not any(re.search(r'\b\d{1,3}\s+[A-Z][a-z]{3,}\b', p.text)
+                   for p in (a, b)):
+            flags.remove('intrusive page number/header')
+    if any(x in flags for x in ('chapter/index or table-of-contents text',
+                               'heading or nonterminal fragment')):
+        return None
+    flags += _hybrid_argument_quality(a, b, category, cue)
+    flags = [f for f in flags if f != 'comparison scope not established by local phrase heuristics']
+    # Verbal adjectives and unresolved deictics are not complete relations.
+    if any(p.pos_ == 'PRON' or p.lemma_.lower() in _HYBRID_UNRESOLVED_HEADS
+           for p in (left_head, right_head)):
+        flags.append('unresolved participant referent')
+    context = sentence[max(0, min(a.start, start)-85): min(len(sentence), max(b.end,end)+85)]
+    if _V412_QUALIFIER.search(context) or _HYBRID_OTHER_STANCE.search(sentence):
+        flags.append('qualified, attributed or hypothetical statement')
+    if _HYBRID_SCOPE_RISK.search(sentence) or re.search(r'[“”"]', sentence):
+        flags.append('context/quotation requires review')
+    if left_head.dep_ in {'conj', 'relcl'} or right_head.dep_ in {'conj', 'relcl'}:
+        flags.append('coordinated or relative-clause argument')
+    if source_mode != 'dependency':
+        flags.append('not dependency-verified')
+    # A parenthetical role within an objection is not an assertion by author.
+    if re.search(r'\b(?:objection|objectors?|argues?|claimed|suggested|hypothesized)\b', sentence, re.I):
+        flags.append('attributed objection or claim')
+    tier = 1 if not flags else 2
+    polarity = 'negated' if _HYBRID_NEGATION.search(context) else 'affirmative'
+    modality = 'modal_or_conditional' if _HYBRID_CLAUSE_MODALS.search(context) else 'unqualified'
+    stance = ('attributed_or_objected' if _HYBRID_OTHER_STANCE.search(sentence)
+              else 'qualified_or_quoted' if tier == 2 else 'source_assertion')
+    note = ('dependency-linked participants; exact source spans' if tier == 1
+            else '; '.join(dict.fromkeys(flags)))
+    record = RelationRecord((a,b), sentence, cue, start, end, category, polarity,
+                            modality, stance, frame, voice, i, source_mode, tier, note)
+    if not (sentence[a.start:a.end] == a.text and sentence[b.start:b.end] == b.text
+            and sentence[start:end] == cue):
+        return None
+    pair = tuple(sorted((a.head,b.head)))
+    p = passages[i]
+    return {'i': i, 'sentence': sentence, 'pair': pair, 'labels': (a.text,b.text),
+            'category': category, 'cue': cue,
+            'cue_context': clean_text(sentence[max(0, start-32):min(len(sentence),end+65)])[:135],
+            'qualified': tier != 1, 'source': p.source,
+            'ordinal': p.ordinal, 'distance': abs(b.start-a.end),
+            'tier': tier, 'polarity': polarity, 'modality': modality,
+            'stance': stance, 'frame': frame, 'voice': voice,
+            'validation_note': note, 'canonical': record}
+
+
+def _v412_extract_doc(passages, i, doc, frame):
+    """Grounded arcs from trained dependency labels; no nearest-anchor guessing."""
+    result = []
+    for token in doc:
+        if token.pos_ in {'VERB', 'AUX'} and (token.lemma_.lower() in _V412_VERBS or token.lemma_.lower() == 'be'):
+            lemma = token.lemma_.lower()
+            category = (_V412_VERBS[lemma] if lemma in _V412_VERBS else 'role / identity')
+            subject = _v412_child(token, _V412_SUBJECT_DEPS)
+            obj = _v412_child(token, _V412_OBJECT_DEPS)
+            prep = None
+            if lemma in {'serve','act','function'}:
+                obj, prep = _v412_prep_obj(token, {'as'})
+                if not obj:
+                    continue
+            elif lemma in {'depend','rely'}:
+                obj, prep = _v412_prep_obj(token, {'on','upon'})
+            elif lemma in {'result','contribute'}:
+                obj, prep = _v412_prep_obj(token, {'in','to'})
+            elif lemma in {'differ','compare'}:
+                obj, prep = _v412_prep_obj(token, {'from','with','to'})
+            elif lemma == 'influence' and obj is None:
+                obj, prep = _v412_prep_obj(token, {'over'})
+            if subject is not None:
+                agent, agent_prep = _v412_prep_obj(token, {'by'})
+                if obj is None and subject.dep_ in {'nsubjpass', 'csubjpass'}:
+                    obj, prep = agent, agent_prep
+                if obj is None:
+                    continue
+                if subject.dep_ in {'nsubjpass', 'csubjpass'} and agent:
+                    obj, prep = agent, agent_prep
+                    voice = 'passive'
+                else:
+                    voice = 'active'
+                row = _v412_row(passages, i, doc, subject, obj, token, category,
+                                 frame, voice, prep)
+                if row:
+                    result.append(row)
+        # In spacy, a copular clause typically has noun/adjective ROOT and
+        # auxiliary 'is' as a child. Require two actual nominal heads.
+        if token.pos_ in {'NOUN', 'PROPN'}:
+            subject = _v412_child(token, _V412_SUBJECT_DEPS)
+            copula = _v412_child(token, {'cop'})
+            if subject is not None and copula is not None and copula.lemma_.lower() in _V412_COPULAR:
+                row = _v412_row(passages, i, doc, subject, token, token,
+                                 'role / identity', frame)
+                if row:
+                    result.append(row)
+            # 'The Senate as a court of impeachments' is an appositive role;
+            # unlike a mere 'as X as Y' comparison, the preposition has a
+            # noun target attached to a noun head.
+            obj, role_prep = _v412_prep_obj(token, {'as'})
+            if obj is not None and role_prep is not None and obj.pos_ in {'NOUN','PROPN'}:
+                left_text = doc.text[max(0,token.idx-25):role_prep.idx]
+                if not re.search(r'\bas\s+\w+\s+as\b', left_text, re.I):
+                    row = _v412_row(passages, i, doc, token, obj, role_prep,
+                                     'role / identity', frame)
+                    if row:
+                        result.append(row)
+            # Nominal 'appointment of auditors by the board' retains both
+            # explicit prepositional arguments without inventing an actor.
+            if token.lemma_.lower() in _V412_NOMINALS:
+                patient, _ = _v412_prep_obj(token, {'of'})
+                agent, _ = _v412_prep_obj(token, {'by','on','over'})
+                if patient is not None and agent is not None:
+                    row = _v412_row(passages, i, doc, patient, agent, token,
+                                     _V412_NOMINALS[token.lemma_.lower()],
+                                     frame, 'nominal')
+                    if row:
+                        result.append(row)
+    # Multiple arcs in one sentence are allowed, but not repeated versions
+    # of the same literal relationship. Deterministic ordering is essential.
+    seen, unique = set(), []
+    for r in result:
+        key = (r['pair'], r['category'], r['canonical'].cue_start,
+               tuple((p.start,p.end) for p in r['canonical'].participants))
+        if key not in seen:
+            seen.add(key)
+            unique.append(r)
+    return unique
+
+
+def _hybrid_relation_records(passages, terms, X, topics, limit_records=None):
+    """Trained-parser pathway, or safe review-only fallback without a model."""
+    limit_records = HYBRID_REVIEW.max_cue_records if limit_records is None else limit_records
+    parser = _hybrid_dependency_model()
+    if parser is None:
+        old, stats = _hybrid_relation_records_heuristic(passages, terms, X, topics,
+                                                         limit_records)
+        # A heuristic match alone cannot warrant graph eligibility. Continue
+        # to show repeated exploratory observations, without implying syntax.
+        from dataclasses import replace
+        for row in old:
+            row['tier'] = 2
+            row['qualified'] = True
+            row['validation_note'] += '; pretrained parser model unavailable'
+            row['canonical'] = replace(row['canonical'], validation_tier=2,
+                                       validation_note=row['validation_note'])
+        stats['tier_1'] = 0
+        stats['tier_2'] = len(old)
+        stats.update({'extractor_backend':'review_only_heuristic_fallback',
+                      'parser_available':False,'parser_scanned':0,
+                      'parser_candidate_sentences':0,'parser_coverage':0,
+                      'context_scope':'source only; section/coreference not resolved'})
+        return old,stats
+    openers = _signal_repeated_openers(passages)
+    candidate_sentences = []
+    stats = Counter()
+    prefilter = re.compile(r'\b(?:is|are|was|were|be|becomes?|as\s+(?:a|an|the)|'
+                           r'regulat\w*|appoint\w*|depend\w*|influenc\w*|'
+                           r'control\w*|govern\w*|requir\w*|produc\w*|'
+                           r'creat\w*|caus\w*|prevent\w*|support\w*|'
+                           r'confirm\w*|authoriz\w*|compar\w*|differ\w*|'
+                           r'contribut\w*|replac\w*|increas\w*|decreas\w*)\b', re.I)
+    for i,p in enumerate(passages):
+        # Do not propagate a dubious TOC heading as the frame for an entire
+        # collection. Source is known; essay-specific identity is unresolved.
+        for original in _sentences(p.text):
+            sentence = _signal_without_openers(original,openers)
+            if len(sentence) < 30 or len(sentence) > 1300 or not prefilter.search(sentence):
+                continue
+            flags = _hybrid_sentence_quality(sentence)
+            if any(x in flags for x in ('chapter/index or table-of-contents text',
+                                       'heading or nonterminal fragment')):
+                stats['nonprose_skipped'] += 1
+                continue
+            candidate_sentences.append((i,sentence,p.source))
+    original_count = len(candidate_sentences)
+    # Bound parsing work while sampling across the complete input, not simply
+    # the first N records. This cap is a compute budget, not an accuracy claim.
+    if len(candidate_sentences) > 3000:
+        indices = np.linspace(0,len(candidate_sentences)-1,3000,dtype=int)
+        candidate_sentences = [candidate_sentences[int(k)] for k in indices]
+    records=[]
+    for (i,sentence,frame), doc in zip(candidate_sentences, parser.pipe(
+            (s for _,s,_ in candidate_sentences), batch_size=40)):
+        for row in _v412_extract_doc(passages,i,doc,frame):
+            stats['tier_1' if row['tier']==1 else 'tier_2'] += 1
+            records.append(row)
+            if len(records)>=limit_records:
+                break
+        if len(records)>=limit_records:
+            break
+    stats=dict(stats)
+    stats.update({'extractor_backend':'spacy_trained_dependency',
+                  'parser_available':True, 'parser_scanned':len(candidate_sentences),
+                  'parser_candidate_sentences':original_count,
+                  'parser_coverage':round(len(candidate_sentences)/max(1,original_count),3),
+                  'context_scope':'source only; section/coreference not resolved',
+                  'cue_observations':len(records), 'capped':len(records)>=limit_records,
+                  'repeated_openers':len(openers),'anchor_vocabulary':0,
+                  'nonprose_skipped':stats.get('nonprose_skipped', 0)})
+    return records,dict(stats)
+
+
 def hybrid_fixture_benchmark():
     """Small deterministic extraction regression suite, not a gold evaluation.
 
@@ -3463,6 +3815,10 @@ def hybrid_fixture_benchmark():
     ]
     passages = [Passage(j+1, 'fixture.txt', f'line {j+1}', sentence, j+1)
                 for j, (sentence, _, _, _) in enumerate(cases)]
+    if _hybrid_dependency_model() is None:
+        return {'passed': 0, 'total': 0, 'failures': [],
+                'scope': 'Parser unavailable in this environment; syntactic fixtures not run',
+                'status': 'unavailable'}
     records, _ = _hybrid_relation_records(
         passages, np.array([]), np.zeros((len(passages), 0)), [], 250)
     passed = 0
@@ -3475,7 +3831,8 @@ def hybrid_fixture_benchmark():
         else:
             misses.append(f'fixture {j+1}: expected={expected}, observed={observed}')
     return {'passed': passed, 'total': len(cases), 'failures': misses,
-            'scope': 'known, fixed syntactic fixtures only; not independent validation'}
+            'scope': 'known, fixed syntactic fixtures only; not independent validation',
+            'status': 'completed'}
 
 
 def _hybrid_strict_overlap(probe, findings, passages):
@@ -3701,6 +4058,159 @@ def _hybrid_graph_bridges(probes, passages, max_bridges=2):
     return chosen, {'candidate_paths': len(candidates), 'selected_paths': len(chosen)}
 
 
+# v4.12.0: passage retrieval independently checks the entire eligible corpus,
+# strips recurring boilerplate for the vector search only, and contrasts LSA
+# neighbors against lexical similarity. Retrieved pairs remain hypotheses.
+
+
+def _v412_retrieval_content(text, openers):
+    parts=[]
+    for sentence in _sentences(text):
+        s=_signal_without_openers(sentence,openers)
+        # Mask narrow, mechanically recognizable index/heading tokens in the
+        # retrieval copy only. Original evidence is never rewritten.
+        s=re.sub(r'\bFEDERALIST\s+No\.?\s*[IVXLCDM0-9]+\b', ' ', s, flags=re.I)
+        s=re.sub(r'\bThe Same Subject Continued\b', ' ', s, flags=re.I)
+        parts.append(s)
+    return clean_text(' '.join(parts))
+
+
+def _v412_content_shingles(text, n=3):
+    words=[w for w in tokens(text) if len(w)>=4 and w not in STOP]
+    return set(zip(*(words[i:] for i in range(n)))) if len(words)>=n else set()
+
+
+def _hybrid_semantic_links(passages, X, records, strict_findings=(),
+                           max_links=2, existing_signals=()):
+    """Independently compare substantive texts using TF-IDF and SVD.
+
+    This is corpus-trained retrieval, NOT pretrained semantic understanding.
+    Process passages in blocks so long documents are not reduced to a 550-item
+    sample. Literal boilerplate and already-displayed signal evidence are
+    de-prioritized; every output retains its original, unchanged passage.
+    """
+    openers = _signal_repeated_openers(passages)
+    cleaned = [_v412_retrieval_content(p.text, openers) for p in passages]
+    eligible=[i for i,p in enumerate(passages)
+              if len(cleaned[i])>=90 and len(tokens(cleaned[i]))>=16
+              and len(_HYBRID_MENTION_WORD.findall(cleaned[i]))>=17
+              and not _HYBRID_CHAPTER_MARKER.search(cleaned[i][:110])]
+    if len(eligible)<HYBRID_REVIEW.min_lsa_passages:
+        return [],{'status':'insufficient substantive passages',
+                   'examined_passages':len(eligible),'selected':0}
+    text_subset=[cleaned[i] for i in eligible]
+    vectorizer = TfidfVectorizer(stop_words=list(STOP), ngram_range=(1,2),
+                                 min_df=1,max_features=6500,
+                                 sublinear_tf=True,strip_accents='unicode')
+    try:
+        word_X=vectorizer.fit_transform(text_subset)
+    except ValueError:
+        return [],{'status':'insufficient vocabulary','selected':0}
+    components=min(HYBRID_REVIEW.lsa_components,word_X.shape[0]-1,word_X.shape[1]-1)
+    if components<3:
+        return [],{'status':'insufficient matrix rank','selected':0}
+    model=TruncatedSVD(n_components=components,random_state=42,n_iter=4)
+    embedding=model.fit_transform(word_X).astype(np.float32)
+    norms=np.linalg.norm(embedding,axis=1)
+    embedding /=np.maximum(norms[:,None],1e-8)
+    strict_ids={int(i) for f in strict_findings
+                if f.get('kind') not in ('Evidence connection','Unusual language')
+                for i in f.get('evidence',[])}
+    duplicate_sets=[set(s.get('evidence',[])) for s in existing_signals]
+    words=[set(w for w in tokens(t) if len(w)>=4 and w not in STOP)
+           for t in text_subset]
+    shingle_sets=[_v412_content_shingles(t) for t in text_subset]
+    proposals=[]
+    examined=0
+    # O(n^2) similarity arithmetic is blockwise; storage is O(batch*n).
+    # This is bounded to MAX_PASSAGES upstream and does not create n*n arrays.
+    for offset in range(0,len(eligible),96):
+        block=embedding[offset:offset+96] @ embedding.T
+        for k in range(block.shape[0]):
+            pos=offset+k
+            neighbors=np.argsort(-block[k],kind='stable')[1:19]
+            for jloc in neighbors:
+                jloc=int(jloc)
+                if jloc<=pos:
+                    continue
+                i,j=eligible[pos],eligible[jloc]
+                if i in strict_ids and j in strict_ids:
+                    continue
+                if passages[i].source==passages[j].source and abs(
+                        passages[i].ordinal-passages[j].ordinal)<=6:
+                    continue
+                sim=float(block[k,jloc])
+                if sim<0.79 or not words[pos] or not words[jloc]:
+                    continue
+                overlap=len(words[pos]&words[jloc])/max(1,len(words[pos]|words[jloc]))
+                if overlap>.36:
+                    continue
+                # Three-word salient repetition and near duplicates are weak
+                # novelty leads. Exclude them only from this separate list.
+                common_shingles=shingle_sets[pos]&shingle_sets[jloc]
+                if common_shingles and len(common_shingles)>=2:
+                    continue
+                if _signal_near_duplicate(cleaned[i],cleaned[j]):
+                    continue
+                if any({i,j}.issubset(evidence) for evidence in duplicate_sets):
+                    continue
+                examined+=1
+                # Contrasting against a lexical baseline stops LSA's most
+                # repetitive matches from dominating the display quota.
+                lex=float(word_X[pos].multiply(word_X[jloc]).sum())
+                if lex>.66:
+                    continue
+                if overlap<.025 and sim<.93:
+                    continue
+                priority=sim-0.28*lex-0.12*overlap
+                proposals.append((priority,sim,lex,overlap,i,j))
+    proposals.sort(key=lambda z:(-z[0],-z[1],z[4],z[5]))
+    selected=[]
+    for score,sim,lex,overlap,i,j in proposals:
+        if any(i in old['evidence'] or j in old['evidence'] for old in selected):
+            continue
+        a,b=passages[i],passages[j]
+        def best_sentence(k,other):
+            candidates=[s for s in _sentences(cleaned[k])
+                        if len(s)>=28 and len(s)<=1000 and
+                        len(tokens(s))>=5 and
+                        not _HYBRID_CHAPTER_MARKER.search(s)]
+            if not candidates:
+                return clean_text(passages[k].text)[:700]
+            other_terms=set(tokens(cleaned[other]))
+            return max(candidates,key=lambda s:(len(set(tokens(s))&other_terms),
+                                                 min(len(s),330)))
+        a_sentence=best_sentence(i,j)
+        b_sentence=best_sentence(j,i)
+        if _signal_near_duplicate(a_sentence,b_sentence):
+            continue
+        selected.append({'name':f'Possible passage parallel: [{a.pid}] ↔ [{b.pid}]',
+                         'category':'distributional thematic retrieval',
+                         'method':'independent blockwise LSA + TF-IDF contrast',
+                         'evidence':[i,j], 'sentences':[a_sentence,b_sentence],
+                         'anchors':[(),()],
+                         'cues':['Corpus-derived passage match, no relationship inferred']*2,
+                         'similarity':round(sim,3),'lexical_overlap':round(overlap,3),
+                         'tfidf_similarity':round(lex,3),
+                         'level':'Exploratory retrieval lead',
+                         'question':('These passages resemble one another after '
+                                     'boilerplate screening. Is there a meaningful '
+                                     'parallel or contrast, or just shared subject matter?'),
+                         'caution':('This is an unsupervised retrieval hypothesis, '
+                                    'not semantic equivalence, a relationship '
+                                    'assertion, or a calibrated probability. '
+                                    'Review original source context.')})
+        if len(selected)>=max_links:
+            break
+    return selected,{'status':'completed','components':components,
+                     'candidate_source':'all eligible passages; boilerplate-screened text',
+                     'examined_passages':len(eligible),
+                     'coverage':round(len(eligible)/max(len(passages),1),3),
+                     'evaluated_pairs':examined,'selected':len(selected),
+                     'tfidf_contrast':True,'removed_repeated_openers':len(openers),
+                     'sample_cap_applied':False}
+
+
 def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_probes=4):
     """Source-span relationship observations; only tier-1 edges enter graphs.
 
@@ -3789,7 +4299,7 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
                  'qualified_examples': sum(r['tier'] != 1 for r in evidence_rows),
                  'tier_1_examples': len(tier_1),
                  'graph_neighbors': 0,
-                 'retrieval_method': 'clause-first literal participant spans',
+                 'retrieval_method': representative['canonical'].extractor_id,
                  'level': ('Developing relationship probe' if len(evidence_rows) >= 2
                            else 'Exploratory relationship probe'),
                  'score': score, 'frame': frame,
@@ -3836,7 +4346,7 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
     graph_edges = [p for p in candidates if p['graph_eligible']]
     bridges, bridge_stats = _hybrid_graph_bridges(graph_edges, passages)
     semantic, semantic_stats = _hybrid_semantic_links(
-        passages, X, records, strict_findings)
+        passages, X, records, strict_findings, existing_signals=())
     stats.update({'typed_relation_groups': len(groups),
                   'candidate_edges': len(candidates),
                   'selected_edges': len(selected),
@@ -3847,7 +4357,7 @@ def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_p
                   'semantic_retrieval': semantic_stats,
                   'graph_bridges': bridge_stats,
                   'review_settings': vars(HYBRID_REVIEW),
-                  'scope': 'bounded clause-first participant spans; heuristic NP validation, not a dependency parse',
+                  'scope': 'trained dependency parser when installed; otherwise review-only heuristic observations',
                   'not_calibrated': True})
     return selected, bridges, semantic, stats
 
@@ -5312,7 +5822,8 @@ def export_report(analysis):
             rows += [f"Evidence [{p.pid}] {p.source}, {p.location}",
                      'Observed sentence: ' + sentence, '', '````text', p.text, '````', '']
     rows += ['', '## Experimental hybrid relationship probes', '',
-             'Typed relationship-cue observations are leads, not grammatical parses, verified assertions, or evidence-backed finding counts.',
+             'Typed relationships use a trained dependency parser when available. Dependency arcs are not guarantees of semantic correctness or factual truth.',
+             ('Parser status: ' + analysis['diagnostics'].get('hybrid', {}).get('extractor_backend', 'unknown') + '; source/section identity may remain unresolved.'),
              'Only tier-1 source-span relationships with repeated independent evidence may form graph edges. No graph path proves causality or truth.', '']
     if not analysis.get('hybrid_probes'):
         rows += ['No typed relationship probes selected.', '']
@@ -5670,7 +6181,10 @@ def main():
                            file_name='signalfoundry_signal_indicators.csv', mime='text/csv')
         st.divider()
         st.subheader('Experimental hybrid relationship probes')
-        st.caption('Relationship arguments are extracted from source clauses, not selected from a pre-existing vocabulary. Tier 1 is graph-eligible only with independently repeated support; Tier 2 is review-only. Neither is verified truth. No AI provider is used.')
+        if analysis['diagnostics'].get('hybrid', {}).get('parser_available'):
+            st.caption('Trained English dependency parsing is active. Tier 1 requires parsed source-spans and repeated evidence before graph eligibility; Tier 2 is review-only. Parsing does not establish truth or complete referent identity.')
+        else:
+            st.warning('The trained English parser model was not found. Typed relationships are review-only heuristic observations; graph promotion is disabled. Install the updated requirements.txt to enable the parser.')
         for n, probe in enumerate(analysis.get('hybrid_probes', []), 1):
             with st.expander(f"Probe {n}: {probe['name']} · {probe['level']}", expanded=n == 1):
                 st.write(probe['question'])
