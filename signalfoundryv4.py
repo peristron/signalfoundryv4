@@ -23,7 +23,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.9.2"
+APP_VERSION = "4.10.0"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 2_000_000
 MAX_PASSAGES = 3200
@@ -2623,6 +2623,599 @@ def exploratory_signal_layer(passages, topics, topic_pairs, norm_w,
     }
 
 
+# v4.10 experimental relationship probes. This layer is additive: none of its
+# observations are counted as evidence-backed findings or passed to the AI layer.
+# It uses only already-required scikit-learn; no downloads or external API calls.
+from sklearn.decomposition import TruncatedSVD
+
+
+@dataclass(frozen=True)
+class HybridReviewSettings:
+    # Screening/compute budgets, not calibrated probabilities. Tune only
+    # against independent positive and negative evidence fixtures.
+    max_anchor_terms: int = 240
+    left_anchor_distance: int = 52
+    right_anchor_distance: int = 58
+    max_cue_records: int = 5000
+    min_lsa_passages: int = 20
+    lsa_components: int = 36
+    lsa_candidate_floor: float = .76
+    lsa_no_shared_anchor_floor: float = .90
+    lsa_max_literal_jaccard: float = .36
+
+
+HYBRID_REVIEW = HybridReviewSettings()
+
+_HYBRID_RELATION_PATTERNS = (
+    ('role / identity', re.compile(
+        r'\b(?:serv(?:es|ed|ing)?\s+as|acts?\s+as|functions?\s+as|'
+        r'as\s+(?:a|an|the)|constitut(?:e|es|ed)|is\s+(?:a|an|the))\b', re.I)),
+    ('authority / influence', re.compile(
+        r'\b(?:influenc(?:e|es|ed|ing)|controll?(?:s|ed|ing)|regulat(?:e|es|ed|ing)|'
+        r'appoint(?:s|ed|ing)?|nominat(?:e|es|ed|ing)|approv(?:e|es|ed|ing)|'
+        r'delegat(?:e|es|ed|ing)|empower(?:s|ed|ing)?|authoriz(?:e|es|ed|ing)|'
+        r'govern(?:s|ed|ing)?|vest(?:s|ed|ing)?\s+(?:in|with)|'
+        r'exercis(?:e|es|ed|ing))\b', re.I)),
+    ('dependence / requirement', re.compile(
+        r'\b(?:depend(?:s|ed|ing)?\s+on|requir(?:e|es|ed|ing)|'
+        r'reli(?:es|ed)\s+on|contingent\s+on|subject\s+to|'
+        r'condition(?:s|ed)?\s+on)\b', re.I)),
+    ('source-described consequence', re.compile(
+        r'\b(?:caus(?:es|ed|ing)|lead(?:s|ing)?\s+to|'
+        r'result(?:s|ed|ing)?\s+in|produc(?:e|es|ed|ing)|'
+        r'contribut(?:e|es|ed|ing)\s+to|give(?:s)?\s+rise\s+to)\b', re.I)),
+    ('comparison / contrast', re.compile(
+        r'\b(?:differ(?:s|ed|ing)?\s+from|compar(?:e|es|ed|ing)\s+(?:to|with)|'
+        r'whereas|unlike|rather\s+than|instead\s+of|'
+        r'more\s+than|less\s+than|versus|contrary\s+to)\b', re.I)),
+    ('constraint / opposition', re.compile(
+        r'\b(?:prevent(?:s|ed|ing)?|prohibit(?:s|ed|ing)?|'
+        r'restrict(?:s|ed|ing)?|limit(?:s|ed|ing)?|'
+        r'exclud(?:e|es|ed|ing)|oppos(?:e|es|ed|ing))\b', re.I)),
+    ('reported support / evidence', re.compile(
+        r'\b(?:support(?:s|ed|ing)?|corroborat(?:e|es|ed|ing)|'
+        r'confirm(?:s|ed|ing)?|demonstrat(?:e|es|ed|ing)|'
+        r'indicat(?:e|es|ed|ing)|suggest(?:s|ed|ing)?)\b', re.I)),
+    ('reported change', re.compile(
+        r'\b(?:becom(?:e|es|ing)|replac(?:e|es|ed|ing)|'
+        r'shift(?:s|ed|ing)?\s+(?:to|from)|'
+        r'increas(?:e|es|ed|ing)|decreas(?:e|es|ed|ing))\b', re.I)),
+)
+_HYBRID_MODAL = re.compile(
+    r'\b(?:may|might|could|would|should|if|unless|suppos(?:e|ed|ing)|'
+    r'possibly|alleg(?:e|ed|edly)|claimed|claims|not|never|without)\b|[“”"?]', re.I)
+_HYBRID_TERMS_NOT_ENTITIES = frozenset({
+    'says', 'seems', 'appears', 'shall', 'every', 'others', 'years',
+    'means', 'reason', 'example', 'generally', 'indeed', 'provided',
+    'however', 'people', 'present', 'different', 'similar', 'chapter',
+    'article', 'further', 'statement', 'numbers', 'certain', 'number',
+    'degree', 'degrees', 'passage', 'possible', 'question', 'questions',
+    'really', 'conclusion', 'matter', 'important', 'therefore',
+    'reported', 'reporting', 'various', 'based', 'recent', 'later',
+    'including', 'indeed', 'another', 'others', 'selected', 'different',
+    'similar', 'explained', 'discussed', 'formed', 'however', 'named',
+    'effective', 'ineffective', 'identified', 'identify', 'reviewed',
+    'better', 'long', 'larger', 'able', 'appears', 'appear', 'subject',
+    'instead', 'ordinary', 'claimed', 'claim', 'report', 'recent',
+    'address', 'recently', 'finding', 'issued', 'mentioned', 'reported',
+})
+
+
+def _hybrid_stem(token):
+    """Very conservative token normalizer, not a synonym or POS model."""
+    token = str(token).casefold().strip()
+    if len(token) > 5 and token.endswith('sses'):
+        return token[:-2]
+    if len(token) > 5 and token.endswith('ies'):
+        return token[:-3] + 'y'
+    if len(token) > 5 and token.endswith('s') and not token.endswith(('ss', 'us', 'is')):
+        return token[:-1]
+    return token
+
+
+def _hybrid_anchor_vocabulary(terms, X, topics, max_terms=None):
+    """Prefer distinctive source terms, not a genre-specific named-entity list."""
+    max_terms = HYBRID_REVIEW.max_anchor_terms if max_terms is None else max_terms
+    masses = np.asarray(X.sum(axis=0)).ravel()
+    counts = np.asarray((X > 0).sum(axis=0)).ravel()
+    n = X.shape[0]
+    candidates = set()
+    for topic in topics:
+        candidates.update(str(term).lower() for term in topic['terms'][:7])
+    # Add corpus-measured candidate vocabulary so detection isn't limited to NMF.
+    ranked = np.argsort(-masses, kind='stable')[:min(750, len(terms))]
+    candidates.update(str(terms[int(i)]).lower() for i in ranked)
+    chosen = []
+    for i, term in enumerate(terms):
+        term = str(term).lower()
+        if term not in candidates:
+            continue
+        words = term.split()
+        if len(words) > 2 or len(words) == 0:
+            continue
+        if any(len(w) < 4 or w in STOP or w in _SIGNAL_TOPIC_NOISE
+               or w in _HYBRID_TERMS_NOT_ENTITIES or w.endswith('ly')
+               for w in words):
+            continue
+        # Isolated participles are usually predicates/adjectives rather than
+        # entities; keep phrases such as 'monitoring program' when meaningful.
+        if len(words) == 1 and term.endswith(('ed', 'ing')):
+            continue
+        if len(words) == 2 and words[0] == words[1]:
+            continue
+        df = int(counts[i])
+        if n >= 15 and df <= 1:
+            continue
+        if n >= 20 and df/n > .5:
+            continue
+        idf = math.log(1 + n / (df + 1))
+        score = math.log1p(masses[i]) * (0.6 + idf ** .5)
+        if len(words) == 2:
+            # Multiword labels are retained but cannot dominate on rarity alone.
+            score *= 1.06
+        chosen.append((score, term))
+    chosen.sort(key=lambda r: (-r[0], r[1]))
+    result = [term for _, term in chosen[:max_terms]]
+    # Longest-first matching prevents 'York' from replacing 'New York' where
+    # that exact phrase is present. Original evidence remains untouched.
+    return sorted(result, key=lambda t: (-len(t.split()), -len(t), t))
+
+
+def _hybrid_mentions(sentence, anchor_pattern, limit=15):
+    """Non-overlapping exact mentions, not inferred named entities."""
+    found = []
+    for m in anchor_pattern.finditer(sentence):
+        label = m.group(0).casefold()
+        if len(found) >= limit:
+            break
+        if any(start <= m.start() < end for _, start, end in found):
+            continue
+        found.append((label, m.start(), m.end()))
+    return found
+
+
+def _hybrid_relational_match(sentence, first, second, max_separation=165):
+    """Require a visible cue near two distinct literals; never infer grammar."""
+    if first[1] > second[1]:
+        first, second = second, first
+    gap = sentence[first[2]:second[1]]
+    if len(gap) > max_separation or re.search(r'[;.!?]', gap):
+        return None
+    cues = []
+    for label, pattern in _HYBRID_RELATION_PATTERNS:
+        for match in pattern.finditer(gap):
+            cues.append((match.start(), label, match.group(0)))
+    if not cues:
+        return None
+    # Favor the closest cue to the middle of the anchor interval.
+    pos, category, cue = min(cues, key=lambda c: abs(c[0] - len(gap)/2))
+    return {'category': category, 'cue': cue, 'gap': len(gap),
+            'qualified': bool(_HYBRID_MODAL.search(sentence))}
+
+
+def _hybrid_relation_records(passages, terms, X, topics, limit_records=None):
+    """Extract cue-centered observations, not all co-occurring word pairs.
+
+    A literal anchor must occur shortly before and another shortly after the
+    exact relation phrase. This is deliberately a high-precision *candidate*
+    scanner, never a grammatical subject/object assertion.
+    """
+    limit_records = HYBRID_REVIEW.max_cue_records if limit_records is None else limit_records
+    vocabulary = _hybrid_anchor_vocabulary(terms, X, topics)
+    if len(vocabulary) < 2:
+        return [], {'anchor_vocabulary': len(vocabulary), 'cue_observations': 0}
+    rx = re.compile(r'(?<!\w)(?:' + '|'.join(re.escape(w) for w in vocabulary)
+                    + r')(?!\w)', re.I)
+    opener_set = _signal_repeated_openers(passages)
+    records = []
+    for i, p in enumerate(passages):
+        for original in _sentences(p.text):
+            sentence = _signal_without_openers(original, opener_set)
+            if len(sentence) < 48 or len(sentence) > 1200:
+                continue
+            mentions = _hybrid_mentions(sentence, rx)
+            if len(mentions) < 2:
+                continue
+            # Each relation cue independently proposes its nearest flanking
+            # anchors. A distant cue in the sentence cannot promote a pair.
+            seen = set()
+            cues = []
+            for label, pattern in _HYBRID_RELATION_PATTERNS:
+                for m in pattern.finditer(sentence):
+                    cues.append((m.start(), m.end(), label, m.group(0)))
+            for start, end, category, cue in sorted(cues)[:22]:
+                # English noun 'causes' frequently means legal cases or
+                # reasons, rather than the verb 'causes'. Avoid confidently
+                # assigning causation to that lexical ambiguity.
+                if (category == 'source-described consequence' and
+                        cue.casefold() == 'causes' and
+                        re.match(r'\s+(?:in|of|for|before)\b', sentence[end:])):
+                    continue
+                left = [a for a in mentions if a[2] <= start and
+                        0 <= start - a[2] <= HYBRID_REVIEW.left_anchor_distance and
+                        not re.search(r'[;.!?]', sentence[a[2]:start])]
+                right = [a for a in mentions if a[1] >= end and
+                         0 <= a[1] - end <= HYBRID_REVIEW.right_anchor_distance and
+                         not re.search(r'[;.!?]', sentence[end:a[1]])]
+                if not left or not right:
+                    continue
+                a = max(left, key=lambda x: x[2])
+                b = min(right, key=lambda x: x[1])
+                na, nb = _hybrid_stem(a[0]), _hybrid_stem(b[0])
+                if na == nb or set(na.split()) & set(nb.split()):
+                    continue
+                pair = tuple(sorted((na, nb)))
+                key = (pair, category)
+                if key in seen:
+                    continue
+                seen.add(key)
+                records.append({'i': i, 'sentence': sentence,
+                                'pair': pair, 'labels': (a[0], b[0]),
+                                'category': category, 'cue': cue,
+                                'cue_context': clean_text(sentence[start:b[2]])[:125],
+                                'qualified': bool(_HYBRID_MODAL.search(sentence)),
+                                'source': p.source, 'ordinal': p.ordinal,
+                                'distance': b[1] - a[2]})
+                if len(records) >= limit_records:
+                    break
+            if len(records) >= limit_records:
+                break
+        if len(records) >= limit_records:
+            break
+    return records, {'anchor_vocabulary': len(vocabulary),
+                     'cue_observations': len(records),
+                     'capped': len(records) >= limit_records,
+                     'repeated_openers': len(opener_set)}
+
+
+def _hybrid_strict_overlap(probe, findings, passages):
+    """Detect duplicate assertions as well as overlapping literal anchors.
+
+    A signal can use different headline terms yet repeat the entire source
+    wording of an explicit link (e.g. a dimensionality sentence that repeats
+    Point -> Line -> Square). This check is text-specific, not a claim of
+    abstract semantic equivalence.
+    """
+    direct = _signal_covered_by_strict(
+        {'display_anchors': probe['pair']}, findings, passages)
+    if direct:
+        return direct
+    for finding in findings:
+        if finding.get('kind') in ('Evidence connection', 'Unusual language'):
+            continue
+        for detail in finding.get('chain_details', []):
+            a = str(detail.get('subject', ''))
+            b = str(detail.get('object', ''))
+            if not a or not b:
+                continue
+            for sentence in probe['sentences']:
+                if _signal_term_present(sentence, a) and _signal_term_present(sentence, b):
+                    return finding['title']
+    return ''
+
+
+def _hybrid_distinct_evidence(rows, max_rows=3):
+    """Count independent evidence stretches, excluding near duplicate sentences."""
+    chosen, excluded = [], 0
+    for row in sorted(rows, key=lambda r: (r['qualified'], r['distance'],
+                                           r['source'], r['ordinal'])):
+        if any((r['source'] == row['source'] and
+                abs(r['ordinal']-row['ordinal']) <= 3) or
+               _signal_near_duplicate(r['sentence'], row['sentence'])
+               for r in chosen):
+            excluded += 1
+            continue
+        chosen.append(row)
+        if len(chosen) >= max_rows:
+            break
+    return chosen, excluded
+
+
+def _hybrid_semantic_links(passages, X, records, strict_findings=(), max_links=2):
+    """Distributional LSA retrieves possible parallels, never verifies them.
+
+    Similarity is calculated from the *corpus itself*. This is not a pretrained
+    sentence embedding model and does not prove synonymous terms or claims.
+    Both displayed sentences independently contain explicit relation cues.
+    """
+    n, vocab_size = X.shape
+    if n < HYBRID_REVIEW.min_lsa_passages or vocab_size < 12 or len(records) < 3:
+        return [], {'status': 'insufficient corpus for LSA', 'evaluated_pairs': 0}
+    components = min(HYBRID_REVIEW.lsa_components, n-1, vocab_size-1)
+    if components < 3:
+        return [], {'status': 'insufficient rank', 'evaluated_pairs': 0}
+    svd = TruncatedSVD(n_components=components, random_state=42, n_iter=4)
+    Z = svd.fit_transform(X).astype(np.float32)
+    norms = np.linalg.norm(Z, axis=1)
+    Z /= np.where(norms > 1e-8, norms, 1)[:, None]
+    # One cue-bearing record per passage; bounded matrix, never an all-pairs
+    # similarity materialization across a large uploaded corpus.
+    by_pid = {}
+    for r in sorted(records, key=lambda x: (x['qualified'], x['distance'])):
+        by_pid.setdefault(r['i'], r)
+    sampled = sorted(by_pid.values(), key=lambda r: (r['source'], r['ordinal']))
+    if len(sampled) > 360:
+        positions = np.linspace(0, len(sampled)-1, 360, dtype=int)
+        sampled = [sampled[int(k)] for k in positions]
+    ids = [r['i'] for r in sampled]
+    Sims = Z[ids] @ Z[ids].T
+    proposals = []
+    considered = 0
+    strict_ids = {int(i) for f in strict_findings
+                  if f.get('kind') not in ('Evidence connection', 'Unusual language')
+                  for i in f.get('evidence', [])}
+    for a in range(len(sampled)):
+        r1 = sampled[a]
+        for b in np.argsort(-Sims[a], kind='stable')[1:9]:
+            b = int(b)
+            if b <= a:
+                continue
+            r2 = sampled[b]
+            if r1['source'] == r2['source'] and abs(r1['ordinal']-r2['ordinal']) <= 4:
+                continue
+            if r1['category'] != r2['category']:
+                continue
+            if r1['pair'] == r2['pair'] or r1['i'] in strict_ids or r2['i'] in strict_ids:
+                continue
+            if _signal_near_duplicate(r1['sentence'], r2['sentence']):
+                continue
+            similarity = float(Sims[a, b])
+            if similarity < HYBRID_REVIEW.lsa_candidate_floor:
+                continue
+            entity_a = set(' '.join(r1['pair']).split())
+            entity_b = set(' '.join(r2['pair']).split())
+            # With no shared literal entity the retrieval is especially
+            # ambiguous. Demand unusually high distributional agreement.
+            if not (entity_a & entity_b) and similarity < HYBRID_REVIEW.lsa_no_shared_anchor_floor:
+                continue
+            w1 = {w for w in tokens(r1['sentence']) if len(w) >= 5}
+            w2 = {w for w in tokens(r2['sentence']) if len(w) >= 5}
+            lexical = len(w1 & w2) / max(1, len(w1 | w2))
+            if lexical > HYBRID_REVIEW.lsa_max_literal_jaccard:
+                continue
+            considered += 1
+            proposals.append((similarity, lexical, r1, r2))
+    proposals.sort(key=lambda x: (-x[0], x[2]['i'], x[3]['i']))
+    chosen = []
+    for similarity, lexical, a, b in proposals:
+        if any(len({a['i'], b['i']} & set(x['evidence'])) > 0 for x in chosen):
+            continue
+        chosen.append({'name': (f"Possible parallel: {' / '.join(a['pair'])} "
+                                    f"vs {' / '.join(b['pair'])} · {a['category']}"),
+                       'category': a['category'],
+                       'method': 'distributional retrieval only',
+                       'evidence': [a['i'], b['i']],
+                       'sentences': [a['sentence'], b['sentence']],
+                       'anchors': [a['labels'], b['labels']],
+                       'cues': [a['cue'], b['cue']],
+                       'similarity': round(similarity, 3),
+                       'lexical_overlap': round(lexical, 3),
+                       'level': 'Exploratory retrieval lead',
+                       'question': ('These two source passages have a similar corpus-derived '
+                                    'distributional representation and the same broad relation-cue type. '
+                                    'Do they describe the same underlying issue?'),
+                       'caution': ('Not an asserted shared relationship or paraphrase. '
+                                   'Corpus-trained LSA similarity is a retrieval feature only; '
+                                   'different entities, quotations, qualifiers and context may '
+                                   'make the passages unrelated.')})
+        if len(chosen) >= max_links:
+            break
+    return chosen, {'status': 'completed', 'components': components,
+                    'cue_passages_examined': len(sampled),
+                    'evaluated_pairs': considered,
+                    'selected': len(chosen)}
+
+
+def _hybrid_graph_bridges(probes, passages, max_bridges=2):
+    """Two cue-linked graph edges with one shared node, never transitivity.
+
+    Requiring different source passages guards against treating a single
+    complex sentence as a multi-step concept bridge.
+    """
+    by_node = defaultdict(list)
+    for probe in probes:
+        if probe.get('covered_by'):
+            continue
+        for node in probe['pair']:
+            by_node[node].append(probe)
+    candidates = []
+    for shared, edges in by_node.items():
+        if len(edges) < 2 or len(edges) > 16:
+            continue
+        for j, a in enumerate(edges):
+            for b in edges[j+1:]:
+                outer_a = next((x for x in a['pair'] if x != shared), None)
+                outer_b = next((x for x in b['pair'] if x != shared), None)
+                if not outer_a or not outer_b or outer_a == outer_b:
+                    continue
+                if a['category'] == b['category']:
+                    continue
+                if set(a['evidence']) & set(b['evidence']):
+                    continue
+                ia, ib = a['evidence'][0], b['evidence'][0]
+                if passages[ia].source == passages[ib].source and abs(
+                        passages[ia].ordinal - passages[ib].ordinal) <= 2:
+                    continue
+                if _signal_near_duplicate(a['sentences'][0], b['sentences'][0]):
+                    continue
+                score = a['score'] + b['score'] + .4 * min(
+                    a['separated_examples'], b['separated_examples'])
+                candidates.append((score, shared, outer_a, outer_b, a, b))
+    candidates.sort(key=lambda x: (-x[0], x[1], x[2], x[3]))
+    chosen = []
+    for score, center, left, right, a, b in candidates:
+        if any(center == old['middle'] for old in chosen):
+            continue
+        chosen.append({
+            'name': f'{left} ← {center} → {right}',
+            'middle': center, 'outer_nodes': (left, right),
+            'edge_descriptions': (a['name'], b['name']),
+            'category': 'two-edge evidence path',
+            'level': 'Exploratory concept bridge',
+            'evidence': [a['evidence'][0], b['evidence'][0]],
+            'sentences': [a['sentences'][0], b['sentences'][0]],
+            'cue_text': [a['cue_text'][0], b['cue_text'][0]],
+            'score': round(score, 2),
+            'question': (f'"{center}" appears in two distinct cue-linked '
+                         f'passages, one involving "{left}" and another '
+                         f'involving "{right}". Do those contexts reveal '
+                         'an interesting connection worth investigating?'),
+            'caution': ('Two graph edges do not establish a relationship '
+                        'between their outer concepts. Both cues and their '
+                        'context require independent review.')
+        })
+        if len(chosen) >= max_bridges:
+            break
+    return chosen, {'candidate_paths': len(candidates), 'selected_paths': len(chosen)}
+
+
+def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_probes=4):
+    """Graph-based relationship probes from source-visible, typed lexical cues.
+
+    Nodes are literal corpus labels. Edges require original text mentioning
+    both labels with an explicit nearby cue. Graph structure only prioritizes
+    inspection; it cannot infer direction, semantics or truth.
+    """
+    records, stats = _hybrid_relation_records(passages, terms, X, topics)
+    groups = defaultdict(list)
+    for r in records:
+        groups[(r['pair'], r['category'])].append(r)
+    neighbors = defaultdict(set)
+    for (a_b, category), rows in groups.items():
+        a, b = a_b
+        neighbors[a].add(b)
+        neighbors[b].add(a)
+    candidates = []
+    for (pair, category), rows in groups.items():
+        evidence_rows, duplicate_count = _hybrid_distinct_evidence(rows, 3)
+        if not evidence_rows:
+            continue
+        evidence_ids = [r['i'] for r in evidence_rows]
+        # Strong relations must be supported by multiple source stretches;
+        # single quotes and hypothetical questions are always exploratory.
+        independently_supported = len(evidence_rows) >= 2
+        qualified = sum(r['qualified'] for r in evidence_rows)
+        # Do not fill display slots with a weak one-off coincidence. Only a
+        # short, unqualified explicit relation can be an isolated probe;
+        # broad 'suggested', 'rather than', 'is the' and 'as a' cues need
+        # evidence in more than one separated source stretch.
+        single = len(evidence_rows) == 1
+        # Repeated observations within the same paragraph group count as
+        # ONE independent evidence stretch, but their recurrence can justify
+        # displaying a carefully labeled exploratory lead.
+        local_recurrence = (single and
+                            len({r['i'] for r in rows}) >= 2 and
+                            category in ('role / identity', 'authority / influence'))
+        if single:
+            row = evidence_rows[0]
+            cue = row['cue'].lower().strip()
+            strong_cue = (row['category'] in (
+                'authority / influence', 'dependence / requirement',
+                'source-described consequence', 'constraint / opposition') or
+                cue in ('serves as', 'acts as', 'functions as',
+                        'differs from'))
+            if local_recurrence:
+                if row['distance'] > 80:
+                    continue
+            elif row['qualified'] or row['distance'] > 55 or not strong_cue:
+                continue
+        graph_degree = len(neighbors[pair[0]] | neighbors[pair[1]]) - 2
+        graph_degree = max(0, graph_degree)
+        score = (min(len(evidence_rows), 3) * 1.6 +
+                 min(len({r['source'] for r in evidence_rows}), 3) * .4 +
+                 .08 * min(graph_degree, 5) +
+                 .2 * min(len(rows), 12) - .55 * qualified)
+        title = f'{pair[0]} ↔ {pair[1]} · {category}'
+        probe = {'name': title, 'pair': pair, 'category': category,
+                 'cue_text': [r['cue_context'] for r in evidence_rows],
+                 'evidence': evidence_ids,
+                 'sentences': [r['sentence'] for r in evidence_rows],
+                 'total_observations': len(rows),
+                 'same_stretch_repetitions': len(rows) if local_recurrence else 0,
+                 'separated_examples': len(evidence_rows),
+                 'qualified_examples': qualified,
+                 'graph_neighbors': graph_degree,
+                 'retrieval_method': 'literal anchors + nearby typed cue',
+                 'level': ('Developing relationship probe' if independently_supported
+                           else 'Exploratory relationship probe'),
+                 'score': score,
+                 'question': (f'Do these passages, including wording such as '
+                              f'"{evidence_rows[0]["cue_context"]}", describe a '
+                              f'substantive {category} relationship between '
+                              f'"{pair[0]}" and "{pair[1]}"?'),
+                 'caution': ('The cue is a literal textual pattern, not a verified '
+                             'subject–predicate–object parse. Word order does not '
+                             'prove direction, and sources may be quoted, hypothetical, '
+                             'negated or otherwise qualified.')}
+        covered = _hybrid_strict_overlap(probe, strict_findings, passages)
+        probe['covered_by'] = covered
+        # The strict detector is already the appropriate place for this
+        # observation. Do not reintroduce it under a different graph label.
+        if covered:
+            continue
+        # This matters especially when a corpus has many semantic variants
+        # on the same theme: a new edge must carry new source support.
+        candidates.append(probe)
+    candidates.sort(key=lambda r: (bool(r['covered_by']),
+                                   -int(r['separated_examples'] >= 2),
+                                   -r['score'], r['name']))
+    picked = []
+    single_count = 0
+    for probe in candidates:
+        if probe['separated_examples'] == 1 and single_count >= 1:
+            continue
+        if any(bool(set(probe['evidence']) & set(old['evidence']))
+               for old in picked):
+            continue
+        if any(probe['pair'] == old['pair'] for old in picked):
+            continue
+        picked.append(probe)
+        if probe['separated_examples'] == 1:
+            single_count += 1
+        if len(picked) >= max_probes:
+            break
+    bridges, bridge_stats = _hybrid_graph_bridges(candidates, passages)
+    semantic, semantic_stats = _hybrid_semantic_links(passages, X, records, strict_findings)
+    stats.update({'typed_relation_groups': len(groups),
+                  'candidate_edges': len(candidates),
+                  'selected_edges': len(picked),
+                  'overlap_with_strict': sum(bool(p['covered_by']) for p in picked),
+                  'semantic_retrieval': semantic_stats,
+                  'graph_bridges': bridge_stats,
+                  'review_settings': vars(HYBRID_REVIEW),
+                  'scope': 'bounded literal-cue graph, not a complete relation extractor',
+                  'not_calibrated': True})
+    return picked, bridges, semantic, stats
+
+
+def hybrid_probe_csv(analysis):
+    """Flat, source-traceable hybrid observations; spreadsheet-safe output."""
+    result = io.StringIO(newline='')
+    keys = ['kind', 'name', 'level', 'category', 'cue', 'source', 'location',
+            'pid', 'observed_sentence', 'full_passage', 'overlap_with_strict',
+            'semantic_similarity', 'lexical_overlap']
+    wr = csv.DictWriter(result, fieldnames=keys)
+    wr.writeheader()
+    for kind, collection in (('typed relationship', analysis.get('hybrid_probes', [])),
+                             ('graph concept bridge', analysis.get('hybrid_bridges', [])),
+                             ('semantic retrieval', analysis.get('hybrid_semantic', []))):
+        for entry in collection:
+            for i, sentence, cue in zip(entry['evidence'], entry['sentences'],
+                                        entry.get('cue_text', entry.get('cues', []))):
+                p = analysis['passages'][i]
+                values = {'kind': kind, 'name': entry['name'],
+                          'level': entry['level'], 'category': entry['category'],
+                          'cue': cue, 'source': p.source, 'location': p.location,
+                          'pid': p.pid, 'observed_sentence': sentence,
+                          'full_passage': p.text,
+                          'overlap_with_strict': entry.get('covered_by', ''),
+                          'semantic_similarity': entry.get('similarity', ''),
+                          'lexical_overlap': entry.get('lexical_overlap', '')}
+                wr.writerow({k: ("'" + str(v) if str(v).lstrip().startswith(
+                    ('=', '+', '-', '@')) else v) for k, v in values.items()})
+    return result.getvalue()
+
+
 def signal_layer_csv(analysis):
     """Verbatim evidence and inspectable signal features, spreadsheet safe."""
     out = io.StringIO(newline='')
@@ -2853,6 +3446,11 @@ def build_analysis(passages, profile):
                          "evidence": [i], "source_count": 1, "strength": .25,
                          "caution": "Lexical unusualness alone does not establish importance."})
 
+    # Hybrid typed-cue and distributional retrieval probes run in parallel with
+    # (not instead of) the existing findings and Signal Layer. Neither changes
+    # strict finding counts or triggers external model requests.
+    hybrid_probes, hybrid_bridges, hybrid_semantic, hybrid_stats = hybrid_relationship_layer(
+        passages, X, terms, topics, findings)
     # Annotate overlap after strict findings exist, before final signal display.
     signals = _signal_finalize_candidates(signals, findings, passages, max_signals=4)
     signal_stats['displayed_signals'] = len(signals)
@@ -2876,13 +3474,17 @@ def build_analysis(passages, profile):
             "source_ord_to_index": {(p.source, p.ordinal): i for i, p in enumerate(passages)},
             "findings": findings, "evidence_ledger": ledger, "investigative_leads": investigation,
             "candidate_audit": candidate_audit, "signals": signals,
+            "hybrid_probes": hybrid_probes, "hybrid_bridges": hybrid_bridges,
+            "hybrid_semantic": hybrid_semantic,
             "transcript_patterns": transcript_patterns, "terms": common, "X": X, "vectorizer": vec,
             "sources": sources, "W": W, "pid_to_idx": {p.pid: i for i, p in enumerate(passages)},
             "diagnostics": {"zero_vectors": int((~valid).sum()),
                             "topic_threshold": threshold,
                             "evaluated_pairs": len(pairs),
                             "eligible_pairs": len(candidates),
-                            "pair_rows": pair_rows, "signals": signal_stats, "predicate": predicate_stats, "statements": statement_stats,
+                            "pair_rows": pair_rows, "signals": signal_stats,
+                            "hybrid": hybrid_stats,
+                            "predicate": predicate_stats, "statements": statement_stats,
                             "argument": argument_stats, "issue": issue_stats,
                             "chains": chain_stats, "structured": structured_stats,
                             "module_yield": {
@@ -3917,6 +4519,7 @@ def export_report(analysis):
             "Per-detector output: " + str(analysis["diagnostics"].get("module_yield", {})),
             "Candidate audit export: up to 500 sampled pairs available from Analysis diagnostics in the application; counts are not exhaustive.",
             "Experimental Signal Layer diagnostics: " + str(analysis["diagnostics"].get("signals", {})),
+            "Experimental hybrid relationship diagnostics: " + str(analysis["diagnostics"].get("hybrid", {})),
             "", "## Evidence-backed relationship observations", "",
             "The following are explicitly sourced computational comparisons, not validated facts.", ""]
     if not any(f['kind'] not in ('Evidence connection','Unusual language')
@@ -4036,6 +4639,52 @@ def export_report(analysis):
             p = analysis['passages'][i]
             rows += [f"Evidence [{p.pid}] {p.source}, {p.location}",
                      'Observed sentence: ' + sentence, '', '````text', p.text, '````', '']
+    rows += ['', '## Experimental hybrid relationship probes', '',
+             'Typed relationship-cue observations are leads, not grammatical parses, verified assertions, or evidence-backed finding counts.',
+             'Graph adjacency ranks inspection priority; it does not establish cause, direction, or truth.', '']
+    if not analysis.get('hybrid_probes'):
+        rows += ['No typed relationship probes selected.', '']
+    for n, probe in enumerate(analysis.get('hybrid_probes', []), 1):
+        rows += [f"### Relationship probe {n}: {probe['name']}", '',
+                 f"Review priority: {probe['level']}",
+                 f"Distinct source stretches: {probe['separated_examples']}; "
+                 f"textual observations: {probe['total_observations']}; "
+                 f"qualified or hypothetical examples displayed: {probe['qualified_examples']}",
+                 f"Strict overlap: {probe.get('covered_by') or 'none detected by literal check'}",
+                 'Question: ' + probe['question'],
+                 'Caution: ' + probe['caution'], '']
+        for i, sentence, cue in zip(probe['evidence'], probe['sentences'], probe['cue_text']):
+            p = analysis['passages'][i]
+            rows += [f"Evidence [{p.pid}] {p.source}, {p.location}",
+                     'Observed relationship wording: ' + cue,
+                     'Observed sentence: ' + sentence, '', '````text', p.text, '````', '']
+    rows += ['', '## Experimental two-edge concept bridges', '',
+             'These are source-traceable graph paths, NOT transitive relationships or causal findings.', '']
+    if not analysis.get('hybrid_bridges'):
+        rows += ['No distinct two-edge concept bridges qualified.', '']
+    for n, bridge in enumerate(analysis.get('hybrid_bridges', []), 1):
+        rows += [f"### Concept bridge {n}: {bridge['name']}", '',
+                 'Question: ' + bridge['question'],
+                 'Caution: ' + bridge['caution'], '']
+        for i, sentence, cue in zip(bridge['evidence'], bridge['sentences'], bridge['cue_text']):
+            p = analysis['passages'][i]
+            rows += [f"Evidence [{p.pid}] {p.source}, {p.location}",
+                     'Observed relation wording: ' + cue,
+                     'Original sentence: ' + sentence, '', '````text', p.text, '````', '']
+    rows += ['', '## Experimental distributional retrieval leads', '',
+             'These pairs have only corpus-derived LSA similarity and broad matching relation cues, NOT an asserted common proposition or semantic equivalence.', '']
+    if not analysis.get('hybrid_semantic'):
+        rows += ['No cross-vocabulary retrieval pairs passed conservative screening.', '']
+    for n, entry in enumerate(analysis.get('hybrid_semantic', []), 1):
+        rows += [f"### Retrieval lead {n}: {entry['name']}", '',
+                 f"Corpus LSA similarity (descriptive): {entry['similarity']:.3f}; "
+                 f"literal overlap (descriptive): {entry['lexical_overlap']:.3f}",
+                 entry['question'], 'Caution: ' + entry['caution'], '']
+        for i, sentence, cue in zip(entry['evidence'], entry['sentences'], entry['cues']):
+            p = analysis['passages'][i]
+            rows += [f"Evidence [{p.pid}] {p.source}, {p.location}",
+                     'Cue: ' + cue, 'Observed sentence: ' + sentence,
+                     '', '````text', p.text, '````', '']
     return "\n".join(rows)
 
 
@@ -4345,6 +4994,53 @@ def main():
             st.caption('No source-grounded literal signal qualified in this corpus.')
         st.download_button('Download signal indicators (.csv)', signal_layer_csv(analysis),
                            file_name='signalfoundry_signal_indicators.csv', mime='text/csv')
+        st.divider()
+        st.subheader('Experimental hybrid relationship probes')
+        st.caption('Typed relationship phrases are source-language indicators, not parsed or verified propositions. The graph counts inspectable connections only. No AI provider is used.')
+        for n, probe in enumerate(analysis.get('hybrid_probes', []), 1):
+            with st.expander(f"Probe {n}: {probe['name']} · {probe['level']}", expanded=n == 1):
+                st.write(probe['question'])
+                st.caption(f"Separated evidence: {probe['separated_examples']}; total cue observations: {probe['total_observations']}; graph neighbors (descriptive): {probe['graph_neighbors']}; qualified examples: {probe['qualified_examples']}.")
+                if probe.get('covered_by'):
+                    st.caption('Overlaps an existing strict observation: ' + probe['covered_by'])
+                st.caption(probe['caution'])
+                for i, sentence, cue in zip(probe['evidence'], probe['sentences'], probe['cue_text']):
+                    p = passages[i]
+                    st.caption(f"Evidence [{p.pid}] {p.source} · {p.location} · cue: {cue}")
+                    st.text(sentence)
+                    st.text(p.text)
+        if not analysis.get('hybrid_probes'):
+            st.caption('No typed cue-linked relationships passed screening.')
+        st.subheader('Experimental two-edge concept bridges')
+        st.caption('Two source-linked edges share a literal concept. No relationship between the outer nodes is inferred.')
+        for n, bridge in enumerate(analysis.get('hybrid_bridges', []), 1):
+            with st.expander(f"Bridge {n}: {bridge['name']}"):
+                st.write(bridge['question'])
+                st.caption(bridge['caution'])
+                for i, sentence, cue in zip(bridge['evidence'], bridge['sentences'], bridge['cue_text']):
+                    p = passages[i]
+                    st.caption(f"Evidence [{p.pid}] {p.source} · {p.location} · cue: {cue}")
+                    st.text(sentence)
+                    st.text(p.text)
+        if not analysis.get('hybrid_bridges'):
+            st.caption('No separate source-backed two-edge bridge met the screening rules.')
+        st.subheader('Experimental distributional retrieval leads')
+        st.caption('Local LSA compares corpus-derived passage representations. Similarity nominates candidates, not shared facts, synonyms, or genuine relationships. All original evidence is shown for review.')
+        for n, entry in enumerate(analysis.get('hybrid_semantic', []), 1):
+            with st.expander(f"Retrieval lead {n}: {entry['name']}"):
+                st.write(entry['question'])
+                st.caption(f"Descriptive LSA similarity: {entry['similarity']:.3f}; lexical overlap: {entry['lexical_overlap']:.3f}")
+                st.caption(entry['caution'])
+                for i, sentence, cue in zip(entry['evidence'], entry['sentences'], entry['cues']):
+                    p = passages[i]
+                    st.caption(f"Evidence [{p.pid}] {p.source} · {p.location} · cue: {cue}")
+                    st.text(sentence)
+                    st.text(p.text)
+        if not analysis.get('hybrid_semantic'):
+            st.caption('No cross-vocabulary candidates passed screening.')
+        st.download_button('Download hybrid relationship probes (.csv)',
+                           hybrid_probe_csv(analysis),
+                           file_name='signalfoundry_hybrid_probes.csv', mime='text/csv')
         st.divider()
         st.subheader("Source-traceable evidence inventory")
         ledger = analysis.get('evidence_ledger', [])
