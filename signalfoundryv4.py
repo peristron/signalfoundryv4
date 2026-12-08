@@ -24,7 +24,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.13.0"
+APP_VERSION = "4.14.0"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 2_000_000
 MAX_PASSAGES = 3200
@@ -3710,6 +3710,15 @@ def _v412_row(passages, i, doc, left_head, right_head, predicate,
     # Questions, quote scope, coordinated lists and incomplete references
     # must never become inferred assertions or graph evidence.
     flags += proposition['source_qualifiers']
+    # A tokenizer can split a damaged word into separate tokens and then
+    # incorrectly select only its second half as a clean participant. Review
+    # a split immediately adjacent to either argument even when its extracted
+    # noun chunk does not contain the entire damaged word.
+    for broken in _V413_OCR_SPLIT.finditer(sentence):
+        if any(broken.start() - 2 <= participant.end and
+               broken.end() + 2 >= participant.start for participant in (a, b)):
+            flags.append('OCR-split token adjacent to participant')
+            break
     # Verbal adjectives and unresolved deictics are not complete relations.
     if any(p.pos_ == 'PRON' or p.lemma_.lower() in _HYBRID_UNRESOLVED_HEADS
            for p in (left_head, right_head)):
@@ -3749,6 +3758,9 @@ def _v412_row(passages, i, doc, left_head, right_head, predicate,
             'tier': tier, 'polarity': polarity, 'modality': modality,
             'stance': stance, 'frame': frame, 'voice': voice,
             'validation_note': note, 'canonical': record,
+            'predicate_lemma': ('be' if category == 'role / identity' and
+                                predicate.lemma_.casefold() in {'be','become','remain'}
+                                else predicate.lemma_.casefold()),
             'proposition': proposition}
 
 
@@ -4398,176 +4410,468 @@ def _hybrid_semantic_links(passages, X, records, strict_findings=(),
                      'sample_cap_applied':False}
 
 
-def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_probes=4):
-    """Source-span relationship observations; only tier-1 edges enter graphs.
+# v4.14.0: proposition fidelity is a prerequisite for recurrence credit.
+# Matching noun heads is useful for candidate discovery but NOT a reason to
+# merge evidence.  Roles, complete participant phrases, relation lemma, scope,
+# polarity, modality, and reported stance must remain distinct.
+_V414_NONREFERENTIAL = frozenset({
+    'i','me','myself','you','yourself','he','him','himself','she','her','herself',
+    'it','itself','we','us','ourselves','they','them','themselves','this','that',
+    'these','those','there','here','something','anything','nothing','someone',
+    'anyone','one','ones','thing','things','case','cases','result','results',
+    'matter','matters','situation','situations','former','latter',
+})
+_V414_STOP_HEADLINES = re.compile(
+    r'^(?:no such things?|such things?|the case|a case|the result|the matter)$',re.I)
+_V414_PREPOSITIONS = frozenset({'of','in','on','with','by','under','to','from','for'})
 
-    Graph eligibility is a structural assertion, NOT factual verification.
-    Tier-2 observations remain visible as review leads and as optional
-    candidates for independently screened distributional retrieval.
+
+def _v414_phrase_key(participant):
+    """Conservative surface identity: retain modifiers and named entities.
+
+    Do not reduce 'executive department' and 'legislative department' to
+    'department', or 'United States' and 'States' to one shared head.
     """
-    records, stats = _hybrid_relation_records(passages, terms, X, topics)
-    groups = defaultdict(list)
+    words = re.findall(r'[a-z0-9]+', participant.text.casefold().replace('\u2019',"'"))
+    if not words:
+        return ''
+    while len(words)>1 and words[0] in {'the','a','an'}:
+        words.pop(0)
+    return ' '.join(words)
+
+
+def _v414_is_unresolved(participant):
+    name = _v414_phrase_key(participant)
+    words = name.split()
+    if not words:
+        return True
+    if name in {'the all'}:  # explicit proper name of an entity in the source
+        return False
+    if name in _V414_NONREFERENTIAL or _V414_STOP_HEADLINES.fullmatch(name):
+        return True
+    if words[0] in {'this','that','these','those','such'} and len(words)<=3:
+        return True
+    if words[:3] == ['no','such','thing'] or words[:3] == ['no','such','things']:
+        return True
+    if (participant.head in _V414_NONREFERENTIAL and
+            len(words)<=3 and 'of' not in words):
+        return True
+    return False
+
+
+def _v414_predicate_key(row):
+    """Predicate lemma and identity constructions, not only noun-head pairs."""
+    cue = clean_text(row.get('cue','')).casefold()
+    lemma = str(row.get('predicate_lemma') or '').casefold()
+    if row.get('category') == 'role / identity':
+        if re.search(r'\b(?:serve|serves|served)\b',cue):
+            return 'serve as'
+        if re.search(r'\b(?:act|acts|acted|function|functions)\b',cue):
+            return 'act as'
+        if re.match(r'^(?:as|as a|as an|as the)$',cue):
+            return 'appositive as'
+        return 'be'
+    if lemma:
+        return lemma
+    word=re.search(r'[a-z]+',cue)
+    return _hybrid_stem(word.group()) if word else cue
+
+
+def _v414_group_key(row):
+    """Only compatible complete propositions can count as repeated support.
+
+    None means that a deictic/generic pairing cannot be resolved without
+    inventing an antecedent; it must not earn corpus recurrence credit.
+    """
+    c=row['canonical']
+    a,b=c.participants
+    if _v414_is_unresolved(a) or _v414_is_unresolved(b):
+        return None
+    speech=row.get('proposition',{}).get('speech_act','source_statement')
+    if speech == 'question':
+        return None
+    return (row['source'],row['frame'],row['category'],row.get('voice','active'),
+            _v414_predicate_key(row), _v414_phrase_key(a), _v414_phrase_key(b),
+            row.get('polarity','affirmative'),row.get('modality','unqualified'),
+            row.get('stance','source_assertion'),speech)
+
+
+def _v414_invalid_for_display(row):
+    """Reject syntactic artifacts even if the source span is verbatim."""
+    if _v414_group_key(row) is None:
+        return True
+    note=row.get('validation_note','')
+    invalid=(
+        'fragment/inversion instead of nominal participant',
+        'truncated subject before verb',
+        'coordination instead of object',
+        'embedded finite verb in nominal argument',
+        'non-nominal clause material',
+        'anaphoric identity complement',
+        'secondary finite clause inside object',
+        'OCR-distorted argument',
+        'OCR-split token adjacent to participant',
+        'comparative adjective rather than identity',
+        'heading or nonterminal fragment',
+    )
+    if any(token in note for token in invalid):
+        return True
+    if ('candidate subject is inside a preceding PP' in note and
+            not (row['category']=='role / identity' and
+                 row['cue'].casefold().strip() in {'as a','as an','as the'})):
+        return True
+    a,b=row['canonical'].participants
+    if len(a.text)>105 or len(b.text)>105:
+        return True
+    return False
+
+
+def _v414_evidence_quality(row):
+    """Review order ONLY; this value is not an accuracy probability."""
+    p=row.get('proposition',{})
+    risk=len(p.get('source_qualifiers',[]))
+    return (row.get('tier',2)==1, -min(risk,4),
+            -len(row.get('validation_note','').split(';')),
+            -row.get('distance',0))
+
+
+def _v414_context_variations(records, passages, strict_findings):
+    """Contrast differing complements without claiming contradiction.
+
+    An appointment can be described as made by one institution in one source
+    context and by another institution in another. Never count these as
+    corroborating the same proposition. With only source-level framing, call
+    them contextual variations, not inconsistent facts.
+    """
+    by_context=defaultdict(lambda: defaultdict(list))
+    allowed={'authority / influence','dependence / requirement',
+             'constraint / opposition','source-described consequence',
+             'reported change'}
     for row in records:
-        groups[(row['pair'], row['category'], row['frame'],
-                _hybrid_referent_signature(row))].append(row)
-    # Rank by independent source support, grounded participant spans and
-    # corpus diversity. An unqualified repeated generic copula is not proof.
-    candidates = []
-    for (pair, category, frame, referent_signature), rows in groups.items():
-        # Record these observations in diagnostics, but do not present them as
-        # usable relationships when the purported participants are fragments.
-        invalid_markers = (
-            'fragment/inversion instead of nominal participant',
-            'truncated subject before verb',
-            'coordination instead of object',
-            'embedded finite verb in nominal argument',
-            'non-nominal clause material',
-            'candidate subject is inside a preceding PP',
-            'anaphoric identity complement',
-            'secondary finite clause inside object',
-            'OCR-distorted argument',
-            'comparative adjective rather than identity',
-            'heading or nonterminal fragment',
-        )
-        # PP-introduced role appositions (the Senate as a court) are a special
-        # case: valid investigative observations, but remain Tier 2.
-        eligible_rows = [r for r in rows if not any(
-            marker in r['validation_note'] for marker in invalid_markers
-            if not (marker == 'candidate subject is inside a preceding PP' and
-                    r['category'] == 'role / identity' and
-                    r['cue'].casefold().strip() in {'as a','as an','as the'}))]
-        evidence_rows, _ = _hybrid_distinct_evidence(eligible_rows, 3)
+        if row['category'] not in allowed or _v414_invalid_for_display(row):
+            continue
+        c=row['canonical']; a,b=c.participants
+        # Prefer clear verb/patient or verb/agent relationships. A generic
+        # copula provides no stable predicate to compare across contexts.
+        context=(row['source'],row['frame'],row['category'],
+                 row.get('voice','active'),_v414_predicate_key(row),
+                 _v414_phrase_key(a),row.get('modality','unqualified'),
+                 row.get('polarity','affirmative'),
+                 row.get('proposition',{}).get('speech_act','source_statement'))
+        if context[-1] != 'source_statement':
+            continue
+        by_context[context][_v414_phrase_key(b)].append(row)
+    results=[]
+    for context,variants in by_context.items():
+        if len(variants)<2:
+            continue
+        choices=[]
+        for object_key,items in variants.items():
+            # Do not treat proximity in one paragraph as cross-source evidence.
+            items.sort(key=lambda r:(-int(r['tier']==1),r['i']))
+            best=items[0]
+            if best['tier']==1 and object_key:
+                choices.append(best)
+        choices.sort(key=lambda r:(r['i'],r['canonical'].participants[1].text))
+        if len(choices)<2:
+            continue
+        # Select a bounded, explicitly different pair. Repetitions from the
+        # same passage or a duplicate sentence do not form a variation.
+        match=None
+        for u in choices:
+            for v in choices:
+                if u['i'] != v['i']:
+                    # Neighboring paragraphs can deliberately describe
+                    # different institutions. Explicitly different agents
+                    # are valuable contrasts even when source stretches are
+                    # adjacent or their sentences are near-duplicates.
+                    match=(u,v)
+                    break
+            if match:
+                break
+        if not match:
+            continue
+        x,y=match
+        a,b=x['canonical'].participants
+        other=y['canonical'].participants[1]
+        if not (b.text.strip() and other.text.strip()):
+            continue
+        if set(_v414_phrase_key(b).split())==set(_v414_phrase_key(other).split()):
+            continue
+        # Display the grammatical direction. Patients are appointed BY an
+        # agent; writing 'members -- appoint -- legislature' would reverse it.
+        verb_label=clean_text(x['cue'])
+        if x.get('voice')=='passive' and not re.search(r'\bby\b',verb_label,re.I):
+            verb_label+=' by'
+        headline=(f'{clean_text(a.text)[:55]} -- {verb_label[:38]} -- '
+                  f'{clean_text(b.text)[:42]} / {clean_text(other.text)[:42]}')
+        probe={
+            'name':headline,'pair':x['pair'],'category':'contextual relationship variation',
+            'cue_text':[x['cue_context'],y['cue_context']],
+            'evidence':[x['i'],y['i']],
+            'sentences':[x['sentence'],y['sentence']],
+            'total_observations':2,'same_stretch_repetitions':0,
+            'separated_examples':2,'qualified_examples':2,'tier_1_examples':0,
+            'graph_neighbors':0,'retrieval_method':'dependency+context comparison',
+            'level':'Contextual variation for review','score':8.4,
+            'frame':x['frame'],'graph_eligible':False,'validation_tier':2,
+            'referent_signature':('contextual variation',),
+            'aggregation_signature':'two separately grounded propositions',
+            'proposition_consistency':'different complements; NOT corroborating evidence',
+            'validation_note':('Separate grammatical records with differing complements; '
+                               'shared source is not a verified common institutional frame'),
+            'proposition':{'speech_act':'source_statement',
+                           'source_scope':' / '.join((x['sentence'][:130],y['sentence'][:130])),
+                           'source_qualifiers':['different source contexts not resolved']},
+            'participants':[(a.text,a.head,a.start,a.end),
+                            (b.text,b.head,b.start,b.end),
+                            (other.text,other.head,other.start,other.end)],
+            'polarity':x.get('polarity','affirmative'),
+            'modality':x.get('modality','unqualified'),
+            'stance':'contextual_comparison_not_assertion',
+            'voice':x.get('voice','active'),
+            'question':(f'The source describes "{clean_text(a.text)}" '
+                        f'with two different {x["category"]} complements: '
+                        f'"{clean_text(b.text)}" and "{clean_text(other.text)}". '
+                        'Do the passages concern different institutions, times, or conditions?'),
+            'caution':('These are DIFFERENT source-grounded propositions, not '
+                       'corroborating repetitions or an established contradiction. '
+                       'Their contextual referents have NOT been resolved.'),
+            'review_priority_components':{
+                'distinct_complements':2,'source_support_per_proposition':1,
+                'interpretation':'contextual variation, not equivalence'},
+        }
+        probe['covered_by']=_hybrid_strict_overlap(probe,strict_findings,passages)
+        if not probe['covered_by']:
+            results.append(probe)
+    results.sort(key=lambda r:(-r['score'],r['name']))
+    return results
+
+
+def hybrid_aggregation_benchmark():
+    """Parser-independent test of identity/role-sensitive evidence grouping.
+
+    These checks are synthetic regression fixtures, NOT independent precision
+    estimates on arbitrary prose. Real document tests remain essential.
+    """
+    def r(left,right,*,predicate='appoint',category='authority / influence',
+          modality='unqualified',polarity='affirmative',stance='source_assertion',
+          source='synthetic.txt'):
+        a=RelationParticipant(left,_hybrid_head(left),0,len(left),'patient')
+        b=RelationParticipant(right,_hybrid_head(right),len(left)+10,
+                              len(left)+10+len(right),'agent')
+        return {'canonical':RelationRecord((a,b),'',predicate,0,len(predicate),
+                    category,polarity,modality,stance,source,'passive',0,
+                    'benchmark',1,'synthetic'),
+                'source':source,'frame':source,'category':category,
+                'voice':'passive','cue':predicate,'predicate_lemma':predicate,
+                'polarity':polarity,'modality':modality,'stance':stance,
+                'proposition':{'speech_act':'source_statement'}}
+    scenarios=[
+        ('different agents do not merge',
+         _v414_group_key(r('members','executive department')) !=
+         _v414_group_key(r('members','legislative department'))),
+        ('national and individual states remain distinct',
+         _v414_group_key(r('the United States','a party',predicate='be')) !=
+         _v414_group_key(r('States','a party',predicate='be'))),
+        ('generic this is the case not groupable',
+         _v414_group_key(r('this','the case',predicate='be')) is None),
+        ('generic I/myself not groupable',
+         _v414_group_key(r('I','myself',predicate='be')) is None),
+        ('determiner-only variations still match',
+         _v414_group_key(r('the Senate','a court of impeachments',predicate='be')) ==
+         _v414_group_key(r('Senate','the court of impeachments',predicate='be'))),
+        ('modality does not mix',
+         _v414_group_key(r('Senate','court of impeachments',predicate='be')) !=
+         _v414_group_key(r('Senate','court of impeachments',predicate='be',
+                            modality='modal_or_conditional'))),
+        ('polarity does not mix',
+         _v414_group_key(r('Senate','court of impeachments',predicate='be')) !=
+         _v414_group_key(r('Senate','court of impeachments',predicate='be',
+                            polarity='negated'))),
+        ('source frame does not mix',
+         _v414_group_key(r('Senate','court of impeachments',predicate='be',
+                            source='source-A')) !=
+         _v414_group_key(r('Senate','court of impeachments',predicate='be',
+                            source='source-B'))),
+        ('roles preserved directionally',
+         _v414_group_key(r('board','auditors')) !=
+         _v414_group_key(r('auditors','board'))),
+    ]
+    return {'passed':sum(bool(ok) for _,ok in scenarios),
+            'total':len(scenarios),
+            'failures':[label for label,ok in scenarios if not ok],
+            'scope':'synthetic aggregation tests, not an independent benchmark'}
+
+
+def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_probes=4):
+    """Keep independently grounded propositions distinct BEFORE ranking them.
+
+    Grouping by sorted noun heads caused false corroboration, merging different
+    agents, legal entities, and unrelated generic expressions. This version
+    requires a directed, complete participant/predicate match, and presents
+    differences as contextual variations rather than evidence for one claim.
+    """
+    records,stats=_hybrid_relation_records(passages,terms,X,topics)
+    groups=defaultdict(list)
+    unresolved_count=0
+    invalid_count=0
+    for row in records:
+        key=_v414_group_key(row)
+        if key is None:
+            unresolved_count+=1
+            continue
+        if _v414_invalid_for_display(row):
+            invalid_count+=1
+            continue
+        groups[key].append(row)
+    candidates=[]
+    for key,rows in groups.items():
+        evidence_rows,_=_hybrid_distinct_evidence(rows,3)
         if not evidence_rows:
             continue
-        tier_1 = [r for r in evidence_rows if r['tier'] == 1]
-        if len(evidence_rows) == 1 and not tier_1:
-            # Display a single tier-2 candidate only when it has multiple
-            # independently observed literal occurrences in the same source.
-            if len({r['i'] for r in eligible_rows}) < 2:
-                continue
-        # Repeated scoped relationships can be interesting even when quoted
-        # or objected to; do not allow a one-off generic Tier 1 copula to
-        # outrank three independently sourced qualified observations.
-        score = (2.3 * len(evidence_rows) + .75 * len(tier_1)
-                 + .16 * min(len(eligible_rows), 8)
-                 + .2 * len({r['source'] for r in evidence_rows}))
-        if category == 'role / identity' and all(
-                r['cue'].casefold().strip() in {'is the', 'is a', 'is an'}
-                for r in evidence_rows):
-            score -= 0.45
-        if pair[0] in {'government', 'power', 'authority', 'state'} and pair[1] in {
-                'government', 'power', 'authority', 'state'}:
-            score -= 1.2
-        representative = sorted(tier_1 or evidence_rows,
-            key=lambda r: (len(r['validation_note'].split(';')), -len(r['sentence']),
-                           r['i']))[0]
-        if representative['tier'] == 1 and category == 'role / identity':
-            # Better-delineated noun phrases take precedence over one-off
-            # token-level causation or comparison cues.
-            if len(_HYBRID_MENTION_WORD.findall(representative['labels'][1])) >= 4:
-                score += 1.25
-            if len(_HYBRID_MENTION_WORD.findall(representative['labels'][0])) >= 3:
-                score += 0.45
-        if category == 'source-described consequence' and len(evidence_rows) == 1:
-            score -= .15
-        canonical = representative['canonical']
-        left, right = canonical.participants
-        # The headline keeps complete literal participant phrases, not bare
-        # TF-IDF anchor terms; direction is NOT inferred from word order.
-        headline = (f'{clean_text(left.text)[:65]} -- {canonical.cue_verbatim} -- '
-                    f'{clean_text(right.text)[:65]}')
-        probe = {'name': headline, 'pair': pair, 'category': category,
-                 'cue_text': [r['cue_context'] for r in evidence_rows],
-                 'evidence': [r['i'] for r in evidence_rows],
-                 'sentences': [r['sentence'] for r in evidence_rows],
-                 'total_observations': len(eligible_rows),
-                 'same_stretch_repetitions': 0,
-                 'separated_examples': len(evidence_rows),
-                 'qualified_examples': sum(r['tier'] != 1 for r in evidence_rows),
-                 'tier_1_examples': len(tier_1),
-                 'graph_neighbors': 0,
-                 'retrieval_method': representative['canonical'].extractor_id,
-                 'level': ('Developing relationship probe' if len(evidence_rows) >= 2
-                           else 'Exploratory relationship probe'),
-                 'score': score, 'frame': frame,
-                 'graph_eligible': (len(tier_1) >= 2 and
-                                    len({r['i'] for r in tier_1}) >= 2 and
-                                    len({r['ordinal'] for r in tier_1}) >= 2),
-                 'validation_tier': (1 if tier_1 else 2),
-                 'referent_signature': referent_signature,
-                 'validation_note': representative['validation_note'],
-                 'proposition': representative.get('proposition', {}),
-                 'participants': [(left.text, left.head, left.start, left.end),
-                                  (right.text, right.head, right.start, right.end)],
-                 'polarity': canonical.polarity,
-                 'modality': canonical.modality,
-                 'stance': canonical.stance,
-                 'voice': canonical.voice,
-                 'question': (f'Do the original passages support this observed '
-                              f'{category} wording involving "{left.text}" and '
-                              f'"{right.text}"? Review the participants, '
-                              'attribution, and context.'),
-                 'caution': ('Source spans are exact; grammatical roles remain '
-                            'heuristic. Tier 1 means eligible for graph review, '
-                            'not a proven claim. Tier 2 records are never graph '
-                            'edges. No AI inference is used.')}
-        probe['review_priority_components'] = {
-            'source_support': len(evidence_rows),
-            'syntactically_direct': len(tier_1),
-            'proposition_quality_delta': round(_v413_proposition_priority(probe), 2),
-            'note': 'Descriptive ordinal review ranking, not calibrated accuracy'}
-        probe['score'] += _v413_proposition_priority(probe)
-        # Repeated conditional/quoted observations are useful leads, but not
-        # reliable edges. A single unqualified example cannot authorize graph
-        # promotion when its group includes contextual ambiguity.
-        if (probe['proposition'].get('speech_act') != 'source_statement' or
-            probe['proposition'].get('source_qualifiers') or
-            any(r.get('proposition', {}).get('source_qualifiers') for r in tier_1)):
-            probe['graph_eligible'] = False
-        covered = _hybrid_strict_overlap(probe, strict_findings, passages)
-        probe['covered_by'] = covered
-        if not covered:
+        tier1=[r for r in evidence_rows if r['tier']==1]
+        if not tier1 and len(evidence_rows)<2:
+            # One ambiguous utterance is insufficient to claim recurrence.
+            continue
+        representative=sorted(tier1 or evidence_rows,
+                              key=lambda r:(-_v414_evidence_quality(r)[0],
+                                            len(r['validation_note']),r['i']))[0]
+        canonical=representative['canonical']
+        left,right=canonical.participants
+        source_support=len(evidence_rows)
+        source_quality=sum(1 for r in evidence_rows if r['tier']==1)
+        specificity=min(2.0,0.15*min(12,len(_HYBRID_MENTION_WORD.findall(
+            left.text+' '+right.text))))
+        # Reliability is NOT the discovery score. Repetition only gives a
+        # modest boost after full proposition compatibility is established.
+        score=(3.0 if tier1 else 2.5) + .65*source_support + specificity
+        score+=.45*min(source_quality,2)
+        if representative['category'] in ('authority / influence',
+              'dependence / requirement','constraint / opposition',
+              'comparison / contrast','source-described consequence'):
+            score+=.8
+        if representative['category']=='role / identity':
+            score-=.25
+        if representative['proposition'].get('source_qualifiers'):
+            score-=.2*min(3,len(representative['proposition']['source_qualifiers']))
+        if (right.text.casefold().strip() in {'a party','the party'} or
+            left.text.casefold().strip() in {'the members','members'}):
+            score-=.7
+        display_cue=canonical.cue_verbatim
+        if (canonical.voice=='passive' and
+                not re.search(r'\bby\b',display_cue,re.I)):
+            display_cue+=' by'
+        headline=(f'{clean_text(left.text)[:65]} -- {display_cue} -- '
+                  f'{clean_text(right.text)[:65]}')
+        all_tier1_rows=[r for r in rows if r['tier']==1]
+        # Graph edges demand complete agreement on both participant phrases,
+        # predicate and stance across separate passages. Without verified
+        # local section/coreference identity, no mere noun-head recurrence
+        # can authorize a cross-context edge.
+        scope_verified=bool(canonical.frame and canonical.frame!=representative['source'])
+        graph_allowed=(len(tier1)>=2 and len({r['i'] for r in tier1})>=2 and
+                       scope_verified and len(tier1)==len(evidence_rows) and
+                       all(not r.get('proposition',{}).get('source_qualifiers')
+                           for r in tier1))
+        probe={
+            'name':headline,'pair':representative['pair'],
+            'category':representative['category'],
+            'cue_text':[r['cue_context'] for r in evidence_rows],
+            'evidence':[r['i'] for r in evidence_rows],
+            'sentences':[r['sentence'] for r in evidence_rows],
+            'total_observations':len(rows),'same_stretch_repetitions':0,
+            'separated_examples':source_support,
+            'qualified_examples':sum(r['tier']!=1 for r in evidence_rows),
+            'tier_1_examples':len(tier1),'graph_neighbors':0,
+            'retrieval_method':canonical.extractor_id,
+            'level':('Developing relationship probe' if source_support>=2
+                     else 'Exploratory relationship probe'),
+            'score':score,'frame':representative['frame'],
+            'graph_eligible':graph_allowed,
+            'validation_tier':1 if tier1 else 2,
+            'referent_signature':_hybrid_referent_signature(representative),
+            'aggregation_signature':key,
+            'proposition_consistency':'same directional participants, predicate, modality, polarity and stance',
+            'validation_note':representative['validation_note'],
+            'proposition':representative.get('proposition',{}),
+            'participants':[(left.text,left.head,left.start,left.end),
+                            (right.text,right.head,right.start,right.end)],
+            'polarity':canonical.polarity,'modality':canonical.modality,
+            'stance':canonical.stance,'voice':canonical.voice,
+            'question':(f'Do the original passages support this observed '
+                        f'{representative["category"]} relationship between '
+                        f'"{left.text}" and "{right.text}"? Are the source '
+                        'contexts genuinely compatible?'),
+            'caution':('The participant and predicate phrases are exact source '
+                       'spans. Repeated evidence requires matching directed '
+                       'propositions; grammatical alignment does not establish '
+                       'factual truth or resolve institutional context. '
+                       'No AI inference is used.'),
+            'review_priority_components':{
+                'independent_compatible_observations':source_support,
+                'syntactically_direct':source_quality,
+                'participant_specificity':round(specificity,2),
+                'graph_context_verified':scope_verified,
+                'note':'separate proposition fidelity from investigative priority'},
+        }
+        probe['covered_by']=_hybrid_strict_overlap(probe,strict_findings,passages)
+        if not probe['covered_by']:
             candidates.append(probe)
-    candidates.sort(key=lambda r: (-r['score'], -r['separated_examples'],
-                                   -r['tier_1_examples'], r['name']))
-    selected = []
+    variations=_v414_context_variations(records,passages,strict_findings)
+    candidates.extend(variations)
+    candidates.sort(key=lambda r:(-r['score'],-r['separated_examples'],
+                                  -r['tier_1_examples'],r['name']))
+    selected=[]
     for probe in candidates:
-        # Do not fill the display quota with single uncertain fragments.
-        if probe['separated_examples'] == 1 and probe['validation_tier'] != 1:
+        if probe['validation_tier']!=1 and probe['separated_examples']<2:
             continue
-        if probe.get('proposition', {}).get('speech_act') == 'question':
+        if probe.get('proposition',{}).get('speech_act')=='question':
             continue
-        if any((probe['pair'] == old['pair'] and probe['category'] == old['category'])
-               or (set(probe['evidence']) & set(old['evidence']))
+        overlap=set(probe['evidence'])
+        if any((probe['name']==old['name'] or
+                (len(overlap & set(old['evidence']))>=1 and
+                 (probe['category']=='contextual relationship variation' or
+                  old['category']=='contextual relationship variation')) or
+                (probe['aggregation_signature']==old['aggregation_signature']))
                for old in selected):
             continue
         selected.append(probe)
-        if len(selected) >= max_probes:
+        if len(selected)>=max_probes:
             break
-    # CRITICAL: only structurally validated, independently repeated edges
-    # can participate in graph paths. Ambiguous probe records stay visible.
-    graph_edges = [p for p in candidates if p['graph_eligible']]
-    bridges, bridge_stats = _hybrid_graph_bridges(graph_edges, passages)
-    semantic, semantic_stats = _hybrid_semantic_links(
-        passages, X, records, strict_findings, existing_signals=())
-    stats.update({'typed_relation_groups': len(groups),
-                  'candidate_edges': len(candidates),
-                  'selected_edges': len(selected),
-                  'graph_eligible_edges': len(graph_edges),
-                  'selected_tier_1': sum(p['validation_tier'] == 1 for p in selected),
-                  'selected_tier_2': sum(p['validation_tier'] == 2 for p in selected),
-                  'interrogatives_extracted': sum(r.get('proposition',{}).get('speech_act')=='question' for r in records),
-                  'ocr_participant_risks': sum('OCR-distorted participant' in r.get('proposition',{}).get('source_qualifiers',[]) for r in records),
-                  'modal_or_conditional_records': sum(r.get('proposition',{}).get('modality')=='modal_or_conditional' for r in records),
-                  'proposition_review_scope': 'descriptive grammar/attribution screening; not semantic validation',
-                  'overlap_with_strict': 0,
-                  'semantic_retrieval': semantic_stats,
-                  'graph_bridges': bridge_stats,
-                  'review_settings': vars(HYBRID_REVIEW),
-                  'scope': 'trained dependency parser when installed; otherwise review-only heuristic observations',
-                  'not_calibrated': True})
-    return selected, bridges, semantic, stats
-
+    graph_edges=[p for p in candidates if p.get('graph_eligible')]
+    bridges,bridge_stats=_hybrid_graph_bridges(graph_edges,passages)
+    semantic,semantic_stats=_hybrid_semantic_links(
+        passages,X,records,strict_findings,existing_signals=())
+    stats.update({
+        'typed_relation_groups':len(groups),
+        'aggregation_method':'directional full participant phrases, predicate, stance, polarity, modality and source frame',
+        'generic_references_not_grouped':unresolved_count,
+        'invalid_extractions_not_selected':invalid_count,
+        'contextual_variation_candidates':len(variations),
+        'contextual_variations_selected':sum(p['category']=='contextual relationship variation'
+                                             for p in selected),
+        'aggregation_benchmark':hybrid_aggregation_benchmark(),
+        'candidate_edges':len(candidates),
+        'selected_edges':len(selected),
+        'graph_eligible_edges':len(graph_edges),
+        'selected_tier_1':sum(p['validation_tier']==1 for p in selected),
+        'selected_tier_2':sum(p['validation_tier']==2 for p in selected),
+        'interrogatives_extracted':sum(r.get('proposition',{}).get('speech_act')=='question'
+                                       for r in records),
+        'ocr_participant_risks':sum('OCR-distorted participant' in
+                                    r.get('proposition',{}).get('source_qualifiers',[])
+                                    for r in records),
+        'modal_or_conditional_records':sum(r.get('modality')=='modal_or_conditional'
+                                            for r in records),
+        'proposition_review_scope':'full proposition compatibility required for recurrence; context remains unresolved',
+        'overlap_with_strict':0,
+        'semantic_retrieval':semantic_stats,'graph_bridges':bridge_stats,
+        'review_settings':vars(HYBRID_REVIEW),
+        'scope':'trained grammar, conservative proposition grouping and review-only context variations',
+        'not_calibrated':True,
+    })
+    return selected,bridges,semantic,stats
 
 def hybrid_probe_csv(analysis):
     """Flat, source-traceable hybrid observations; spreadsheet-safe output."""
@@ -4577,7 +4881,7 @@ def hybrid_probe_csv(analysis):
             'semantic_similarity', 'lexical_overlap', 'validation_tier',
             'stance', 'modality', 'polarity', 'frame', 'participant_spans',
             'speech_act', 'source_scope', 'proposition_qualifiers',
-            'review_priority_components']
+            'review_priority_components', 'proposition_consistency', 'aggregation_signature']
     wr = csv.DictWriter(result, fieldnames=keys)
     wr.writeheader()
     for kind, collection in (('typed relationship', analysis.get('hybrid_probes', [])),
@@ -4604,7 +4908,9 @@ def hybrid_probe_csv(analysis):
                           'speech_act': entry.get('proposition',{}).get('speech_act',''),
                           'source_scope': entry.get('proposition',{}).get('source_scope',''),
                           'proposition_qualifiers': str(entry.get('proposition',{}).get('source_qualifiers',[])),
-                          'review_priority_components': str(entry.get('review_priority_components',{}))}
+                          'review_priority_components': str(entry.get('review_priority_components',{})),
+                          'proposition_consistency': entry.get('proposition_consistency',''),
+                          'aggregation_signature': str(entry.get('aggregation_signature',''))}
                 wr.writerow({k: ("'" + str(v) if str(v).lstrip().startswith(
                     ('=', '+', '-', '@')) else v) for k, v in values.items()})
     return result.getvalue()
@@ -6035,7 +6341,7 @@ def export_report(analysis):
             rows += [f"Evidence [{p.pid}] {p.source}, {p.location}",
                      'Observed sentence: ' + sentence, '', '````text', p.text, '````', '']
     rows += ['', '## Experimental hybrid relationship probes', '',
-             'Typed observations use a trained dependency parser when available and preserve separate proposition context, speech act, and quality flags. Dependency arcs do not establish factual or semantic correctness.',
+             'Typed observations use a trained dependency parser when available. Recurrence credit requires matching complete directional participant phrases, relation, polarity, modality and stance; generic references never provide corroboration. Contextual variations are investigative comparisons, NOT contradictions or supporting repetitions.',
              ('Parser status: ' + analysis['diagnostics'].get('hybrid', {}).get('extractor_backend', 'unknown') + '; source/section identity may remain unresolved.'),
              'Only tier-1 source-span relationships with repeated independent evidence may form graph edges. No graph path proves causality or truth.', '']
     if not analysis.get('hybrid_probes'):
@@ -6051,6 +6357,7 @@ def export_report(analysis):
                  'Proposition context (verbatim excerpt): ' + str(probe.get('proposition', {}).get('source_scope', 'not available')),
                  'Speech act: ' + str(probe.get('proposition', {}).get('speech_act', 'unresolved')) +
                  '; proposition risks: ' + str(probe.get('proposition', {}).get('source_qualifiers', [])),
+                 'Proposition aggregation: ' + str(probe.get('proposition_consistency', 'not assessed')),
                  'Review ranking components: ' + str(probe.get('review_priority_components', {})),
                  f"Strict overlap: {probe.get('covered_by') or 'none detected by literal check'}",
                  'Question: ' + probe['question'],
