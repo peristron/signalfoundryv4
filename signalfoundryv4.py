@@ -13,6 +13,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from itertools import chain, islice
+from functools import lru_cache
 
 import numpy as np
 import pandas as pd
@@ -23,7 +24,7 @@ from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-APP_VERSION = "4.10.0"
+APP_VERSION = "4.11.0"
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_CHARS = 2_000_000
 MAX_PASSAGES = 3200
@@ -100,8 +101,9 @@ SENTENCE_BOUNDARY = re.compile(r"([.!?]+[\"'\u201d\u2019)\]]*)(\s+)(?=[A-Z0-9\"'
 TERMINAL = re.compile(r"[.!?][\"'\u201d\u2019)\]]*\s*$")
 
 
-def _sentences(text):
-    """Split on likely sentence boundaries, preserving visible punctuation."""
+@lru_cache(maxsize=8192)
+def _sentences_cached(text):
+    """Reused immutable sentence boundaries across the analysis modules."""
     protected = ABBREV_RE.sub(lambda m: m.group().replace(".", "\ue000"), clean_text(text))
     protected = re.sub(r"\b(?:[A-Z]\.){2,}",
                        lambda m: m.group().replace(".", "\ue000"), protected)
@@ -114,7 +116,12 @@ def _sentences(text):
     tail = protected[previous:].strip()
     if tail:
         parts.append(tail.replace("\ue000", "."))
-    return parts
+    return tuple(parts)
+
+
+def _sentences(text):
+    """Public list interface; all modules share cached original boundaries."""
+    return list(_sentences_cached(str(text or '')))
 
 
 def split_paragraph(text, target=850):
@@ -2793,79 +2800,499 @@ def _hybrid_relational_match(sentence, first, second, max_separation=165):
             'qualified': bool(_HYBRID_MODAL.search(sentence))}
 
 
-def _hybrid_relation_records(passages, terms, X, topics, limit_records=None):
-    """Extract cue-centered observations, not all co-occurring word pairs.
+@dataclass(frozen=True)
+class RelationParticipant:
+    """Verbatim argument span in its original displayed sentence."""
+    text: str
+    head: str
+    start: int
+    end: int
+    role: str
 
-    A literal anchor must occur shortly before and another shortly after the
-    exact relation phrase. This is deliberately a high-precision *candidate*
-    scanner, never a grammatical subject/object assertion.
+
+@dataclass(frozen=True)
+class RelationRecord:
+    """An attributed textual observation, not an assertion of factual truth.
+
+    Spans use Python character offsets in `sentence`. `frame` is a conservative
+    document/section scope label; a missing heading does not establish that two
+    mentions refer to the same entity. Validation tier 1 allows graph use only
+    when participants are syntactically direct and scope cues are not ambiguous.
+    """
+    participants: tuple
+    sentence: str
+    cue_verbatim: str
+    cue_start: int
+    cue_end: int
+    relation_type: str
+    polarity: str
+    modality: str
+    stance: str
+    frame: str
+    voice: str
+    evidence_index: int
+    extractor_id: str
+    validation_tier: int
+    validation_note: str
+
+
+# A deliberately narrow, dependency-free clause inventory. This is not a full
+# parser: complex attribution, appositions, and anaphora remain review-only.
+_HYBRID_RELATIVE = re.compile(r'\b(?:who|which|whose|whereas|although|because)\b', re.I)
+_HYBRID_SUBJECT_PRONOUN = re.compile(
+    r'^(?:who|which|whose|that|it|they|them|he|she|we|you|I|there|this|those|these)$', re.I)
+_HYBRID_MENTION_WORD = re.compile(r"[A-Za-z][A-Za-z'-]*")
+_HYBRID_CLAUSE_MODALS = re.compile(
+    r'\b(?:may|might|would|could|should|will|shall|if|unless|suppos(?:e|ed|ing)|'
+    r'perhaps|possibly|hypothetic(?:al|ally)|whether|ought|must)\b', re.I)
+_HYBRID_NEGATION = re.compile(r'\b(?:not|never|neither|without|no)\b', re.I)
+_HYBRID_OTHER_STANCE = re.compile(
+    r'\b(?:objection(?:s)?|objectors?|it (?:is|was) (?:said|claimed|argued|imagined)|'
+    r'it has been (?:said|claimed|objected)|critics? (?:argue|claim)|'
+    r'in the eyes of (?:one|some)|according to|suppose|supposing|'
+    r'(?:were|had) it (?:to be|been))\b', re.I)
+_HYBRID_SCOPE_RISK = re.compile(
+    r'\b(?:her|his|their|its|that|such|another)\s+(?:constitution|government|'
+    r'president|monarch|kingdom|institution|administration)\b|'
+    r'\b(?:in that|under that|of that)\s+(?:kingdom|state|country|constitution)\b', re.I)
+_HYBRID_PREPOSITION = re.compile(
+    r'\b(?:in|on|of|to|for|with|at|from|by|under|over|between|against|through)\s*$', re.I)
+_HYBRID_NP_LEAD = re.compile(
+    r'\b(?:the|a|an|this|that|these|those|our|your|their|its|his|her|my)\s+'
+    r"(?:[A-Za-z][A-Za-z'-]*\s+){0,7}[A-Za-z][A-Za-z'-]*\s*$", re.I)
+_HYBRID_FINITE_BOUNDARY = re.compile(
+    r'\b(?:is|are|was|were|will|would|could|should|may|might|can|must|'
+    r'has|have|had|does|do|did|being|been|be|therefore|however)\b', re.I)
+_HYBRID_PASSIVE = re.compile(
+    r'\b(?:is|are|was|were|be|been)\s+'
+    r'(?:controlled|appointed|regulated|influenced|governed|approved|'
+    r'prohibited|restricted|required|supported|created|produced|authorized|'
+    r'increased|decreased|caused|replaced|limited|prevented|excluded)\s+by\b', re.I)
+# The noun is the relation. The two PP complements are participants.
+_HYBRID_NOMINAL = (
+    ('authority / influence', re.compile(r'\bappointment\s+of\b', re.I),
+     re.compile(r'\bby\b', re.I)),
+    ('dependence / requirement', re.compile(r'\bdependence\s+of\b', re.I),
+     re.compile(r'\bon\b', re.I)),
+    ('authority / influence', re.compile(r'\binfluence\s+of\b', re.I),
+     re.compile(r'\bover\b', re.I)),
+)
+
+
+def _hybrid_clause_spans(sentence):
+    """Return (start, end) offsets; never rewrite the supporting sentence."""
+    boundaries = {0, len(sentence)}
+    for m in re.finditer(r'[;!?]', sentence):
+        boundaries.add(m.end())
+    for m in _HYBRID_RELATIVE.finditer(sentence):
+        if m.start() > 4:
+            boundaries.add(m.start())
+    for m in re.finditer(r',\s*(?=(?:but|whereas|although|while)\b)', sentence, re.I):
+        boundaries.add(m.end())
+    positions = sorted(boundaries)
+    return [(a, b) for a, b in zip(positions, positions[1:])
+            if sentence[a:b].strip()]
+
+
+def _hybrid_head(phrase):
+    """Lexical NP head estimate, conservatively marked heuristic."""
+    text = re.sub(r'^\s*(?:the|a|an|this|that|these|those|our|your|their|its|'
+                  r'his|her|my)\s+', '', phrase, flags=re.I)
+    words = list(_HYBRID_MENTION_WORD.finditer(text))
+    if not words:
+        return ''
+    # The first preposition marks a modifier in 'court of impeachments',
+    # 'conditions of the universe', etc. Do not treat its noun as a new actor.
+    for i, match in enumerate(words):
+        if match.group().casefold() in {'of', 'in', 'on', 'by', 'with', 'for',
+                                         'to', 'under', 'between', 'from', 'over'} and i > 0:
+            words = words[:i]
+            break
+    while words and words[-1].group().casefold() in {
+            'also', 'only', 'even', 'almost', 'rather', 'just', 'simply',
+            'particularly', 'mainly', 'merely', 'already', 'still'}:
+        words.pop()
+    head = _hybrid_stem(words[-1].group()) if words else ''
+    # Do not turn discourse fillers, auxiliaries, or bare function words into
+    # concept-graph nodes just because a regex found a copula nearby.
+    blocked = {'the', 'a', 'an', 'his', 'her', 'their', 'our', 'your', 'its',
+               'this', 'that', 'those', 'such', 'soon', 'and', 'as', 'or',
+               'which', 'who', 'whose', 'like', 'unlike', 'one', 'other',
+               'same', 'also', 'any', 'some', 'all', 'right', 'left',
+               'there', 'here', 'than', 'more', 'less'}
+    return '' if head in blocked or head in STOP else head
+
+
+def _hybrid_left_phrase(clause, cue_start):
+    """Extract a phrase on the left; pronouns are retained but never guessed."""
+    before = clause[:cue_start]
+    # A relative-clause subject is 'which/who', not an intervening place name.
+    relative = re.match(r'^\s*(who|which|whose)\b', before, re.I)
+    if relative:
+        return (relative.group(1), relative.start(1), relative.end(1))
+    trimmed = re.sub(r'\b(?:not|never|would|could|should|may|might|will|must|can)\s*$',
+                     '', before, flags=re.I).rstrip(' \t,:-')
+    if not trimmed:
+        return None
+    # Choose the latest complete determiner-led phrase. This reduces 'objection
+    # to the Senate' to 'the Senate', instead of binding 'objection' as actor.
+    matches = []
+    # Search overlapping determiner starts: the regex match beginning at 'A'
+    # must not hide a later, more relevant 'the Senate' inside a PP.
+    for det in re.finditer(
+            r'\b(?:the|a|an|this|that|these|those|our|your|their|its|his|her|my)\b',
+            trimmed, re.I):
+        suffix = trimmed[det.start():]
+        if _HYBRID_NP_LEAD.fullmatch(suffix):
+            matches.append((det.start(), suffix))
+    if matches:
+        start, value = max(matches, key=lambda r: r[0])
+        value = value.strip()
+        if len(value) <= 110 and len(_HYBRID_MENTION_WORD.findall(value)) >= 2:
+            return (value, start, start + len(value))
+    # A short bare proper noun is allowed; a long unparsed phrase is not.
+    tokens = list(_HYBRID_MENTION_WORD.finditer(trimmed))
+    if tokens and len(tokens) <= 3 and len(trimmed) <= 40:
+        start = tokens[0].start(); end = tokens[-1].end()
+        return (trimmed[start:end], start, end)
+    return None
+
+
+def _hybrid_right_phrase(clause, cue_end):
+    """Keep a contiguous object noun phrase, including internal PP modifiers."""
+    following = clause[cue_end:]
+    if not following:
+        return None
+    start = cue_end + len(following) - len(following.lstrip(' \t,:-'))
+    rest = clause[start:]
+    if not rest:
+        return None
+    cut = min(len(rest), 125)
+    for m in re.finditer(r'[,;.!?]|\b(?:who|which|whereas|although|because)\b', rest, re.I):
+        cut = min(cut, m.start())
+        break
+    text = rest[:cut]
+    words = list(_HYBRID_MENTION_WORD.finditer(text))
+    if not words:
+        return None
+    # Stop at a finite verb AFTER the first candidate noun. 'the court which
+    # establishes ...' must not become one invented participant.
+    for m in _HYBRID_FINITE_BOUNDARY.finditer(text):
+        if m.start() > 3 and len(_HYBRID_MENTION_WORD.findall(text[:m.start()])) >= 2:
+            text = text[:m.start()]
+            words = list(_HYBRID_MENTION_WORD.finditer(text))
+            break
+    if len(words) > 11:
+        text = text[:words[10].end()]
+        words = words[:11]
+    if not words:
+        return None
+    raw = text[:words[-1].end()].rstrip(' \t,:-')
+    if not raw:
+        return None
+    return (raw, start, start + len(raw))
+
+
+def _hybrid_participant(sentence, absolute_start, absolute_end, role):
+    phrase = sentence[absolute_start:absolute_end]
+    return RelationParticipant(phrase, _hybrid_head(phrase),
+                               absolute_start, absolute_end, role)
+
+
+def _hybrid_quality_flags(sentence, clause, a, b, category, cue, frame):
+    modal = bool(_HYBRID_CLAUSE_MODALS.search(clause))
+    negated = bool(_HYBRID_NEGATION.search(clause))
+    attributed = bool(_HYBRID_OTHER_STANCE.search(sentence))
+    quoted = ('"' in sentence or '\u201c' in sentence or '\u201d' in sentence)
+    frame_risk = bool(_HYBRID_SCOPE_RISK.search(sentence))
+    unresolved = any(_HYBRID_SUBJECT_PRONOUN.fullmatch(
+        re.sub(r'^(?:the|a|an)\s+', '', p.text, flags=re.I).strip())
+        for p in (a, b))
+    # An apparent NP containing a finite verb cannot be relied on as a
+    # participant. Also avoid 'that some agents ...' complements masquerading
+    # as the object of a reporting verb.
+    complex_argument = (bool(_HYBRID_FINITE_BOUNDARY.search(a.text)) or
+                        bool(_HYBRID_FINITE_BOUNDARY.search(b.text)) or
+                        bool(re.match(r'^(?:that|whether|if)\b', b.text, re.I)) or
+                        bool(re.search(r'\b(?:focused|documented|reviewed|'
+                                       r'identified|discussed|described|taught|'
+                                       r'argued|said|stated|used|provided|'
+                                       r'claimed|explained|found|issued|'
+                                       r'selected|recorded)\b', a.text, re.I)))
+    inversion = bool(re.match(r'^\s*(?:so|as)\s+(?:\w+\s+){0,2}$', a.text, re.I))
+    fragmentary_attribute = (
+        category == 'reported change' and
+        bool(re.match(r'^(?:more|less|greater|smaller|higher|lower|detached|'
+                      r'better|worse|different|similar)\b', b.text, re.I)))
+    incomplete_parenthesis = any(p.text.count('(') != p.text.count(')')
+                                 for p in (a,b))
+    weak_head = any(not p.head or len(p.text.split()) > 12 or len(p.text) > 105
+                    for p in (a, b))
+    bad_pair = bool(a.head == b.head or not a.head or not b.head)
+    cue_context = cue.casefold().strip()
+    # Bare copulas without an explicit noun complement are not a relation.
+    role_ambiguous = (category == 'role / identity' and
+                      cue_context in {'as a', 'as an', 'as the', 'is a', 'is an', 'is the'} and
+                      (len(b.text.split()) == 0 or b.head in {'same', 'other', 'one', 'thing'}))
+    stance = ('attributed_or_objected' if attributed else
+              'quoted_or_other_frame' if quoted or frame_risk else 'source_assertion')
+    tier = 1 if not (modal or negated or attributed or quoted or frame_risk or
+                     unresolved or weak_head or bad_pair or role_ambiguous or
+                     complex_argument or inversion or fragmentary_attribute or
+                     incomplete_parenthesis) else 2
+    reasons = []
+    for condition, note in ((modal, 'modal/hypothetical'), (negated, 'negation'),
+                            (attributed, 'reported objection/attribution'),
+                            (quoted, 'quotation'), (frame_risk, 'referent/frame risk'),
+                            (unresolved, 'unresolved pronoun'),
+                            (weak_head, 'uncertain phrase boundary'),
+                            (bad_pair, 'ambiguous or identical heads'),
+                            (role_ambiguous, 'generic copular complement'),
+                            (complex_argument, 'unresolved clause inside participant'),
+                            (inversion, 'inverted or introductory construction'),
+                            (fragmentary_attribute, 'attribute instead of noun argument'),
+                            (incomplete_parenthesis, 'unbalanced parenthetical span')):
+        if condition:
+            reasons.append(note)
+    return tier, ('; '.join(reasons) if reasons else 'direct unqualified cue and literal spans'), (
+        'negated' if negated else 'affirmative'), (
+        'modal_or_conditional' if modal else 'unqualified'), stance
+
+
+def _hybrid_frame_update(current, sentence, source):
+    """Use explicit headings when available; never infer an implicit referent."""
+    heading = re.match(r'^\s*(?:(?:chapter|section|part|book|essay)\s+'
+                       r'[A-Za-z0-9IVXLCDM.:-]+|(?:federalist\s+no\.?\s*\d+))\b',
+                       sentence[:105], re.I)
+    if heading:
+        return source + ' / ' + clean_text(heading.group()).casefold()
+    return current or source
+
+
+def _hybrid_make_row(passages, i, sentence, clause, start_offset, cue_start,
+                     cue_end, category, cue, left, right, frame,
+                     extractor_id='clause_cue', voice='active'):
+    if left is None or right is None:
+        return None
+    roles = (('patient', 'agent') if voice == 'passive' else
+             ('nominal_argument', 'prepositional_argument') if voice == 'nominal'
+             else ('subject', 'object'))
+    a = _hybrid_participant(sentence, start_offset + left[1],
+                            start_offset + left[2], roles[0])
+    b = _hybrid_participant(sentence, start_offset + right[1],
+                            start_offset + right[2], roles[1])
+    if (not a.head or not b.head or a.head == b.head or
+            a.start >= a.end or b.start >= b.end):
+        return None
+    tier, note, polarity, modality, stance = _hybrid_quality_flags(
+        sentence, clause, a, b, category, cue, frame)
+    record = RelationRecord((a, b), sentence, cue,
+                            start_offset + cue_start, start_offset + cue_end,
+                            category, polarity, modality, stance, frame, voice,
+                            i, extractor_id, tier, note)
+    # Exact span equality is the deterministic grounding check. A malformed
+    # extraction never becomes a graph edge, regardless of score.
+    grounded = (sentence[a.start:a.end] == a.text and
+                sentence[b.start:b.end] == b.text and
+                sentence[record.cue_start:record.cue_end] == cue)
+    if not grounded:
+        return None
+    pair = tuple(sorted((a.head, b.head)))
+    passage = passages[i]
+    return {'i': i, 'sentence': sentence, 'pair': pair,
+            'labels': (a.text, b.text), 'category': category, 'cue': cue,
+            'cue_context': clean_text(clause[max(0, cue_start-40):min(len(clause), cue_end+75)])[:135],
+            'qualified': tier != 1, 'source': passage.source,
+            'ordinal': passage.ordinal, 'distance': max(0, b.start - a.end),
+            'tier': tier, 'polarity': polarity, 'modality': modality,
+            'stance': stance, 'frame': frame, 'voice': voice,
+            'validation_note': note, 'canonical': record}
+
+
+def _hybrid_relation_records(passages, terms, X, topics, limit_records=None):
+    """Extraction-first, span-grounded, clause-aware observations.
+
+    Corpus vocabulary is diagnostic only; no NMF or TF-IDF term is allowed to
+    substitute for a subject/object selected from the actual source clause.
+    Some relationships remain tier 2 because a dependency-free heuristic
+    cannot resolve their participants or discourse context honestly.
     """
     limit_records = HYBRID_REVIEW.max_cue_records if limit_records is None else limit_records
-    vocabulary = _hybrid_anchor_vocabulary(terms, X, topics)
-    if len(vocabulary) < 2:
-        return [], {'anchor_vocabulary': len(vocabulary), 'cue_observations': 0}
-    rx = re.compile(r'(?<!\w)(?:' + '|'.join(re.escape(w) for w in vocabulary)
-                    + r')(?!\w)', re.I)
-    opener_set = _signal_repeated_openers(passages)
     records = []
+    frames = {}
+    openers = _signal_repeated_openers(passages)
+    vocab_size = len(_hybrid_anchor_vocabulary(terms, X, topics))
+    stats = Counter()
     for i, p in enumerate(passages):
+        frame = frames.get(p.source, p.source)
         for original in _sentences(p.text):
-            sentence = _signal_without_openers(original, opener_set)
-            if len(sentence) < 48 or len(sentence) > 1200:
+            frame = _hybrid_frame_update(frame, original, p.source)
+            sentence = _signal_without_openers(original, openers)
+            if len(sentence) < 35 or len(sentence) > 1200:
                 continue
-            mentions = _hybrid_mentions(sentence, rx)
-            if len(mentions) < 2:
-                continue
-            # Each relation cue independently proposes its nearest flanking
-            # anchors. A distant cue in the sentence cannot promote a pair.
-            seen = set()
-            cues = []
-            for label, pattern in _HYBRID_RELATION_PATTERNS:
-                for m in pattern.finditer(sentence):
-                    cues.append((m.start(), m.end(), label, m.group(0)))
-            for start, end, category, cue in sorted(cues)[:22]:
-                # English noun 'causes' frequently means legal cases or
-                # reasons, rather than the verb 'causes'. Avoid confidently
-                # assigning causation to that lexical ambiguity.
-                if (category == 'source-described consequence' and
-                        cue.casefold() == 'causes' and
-                        re.match(r'\s+(?:in|of|for|before)\b', sentence[end:])):
+            for cs, ce in _hybrid_clause_spans(sentence):
+                clause = sentence[cs:ce]
+                if len(clause.strip()) < 16:
                     continue
-                left = [a for a in mentions if a[2] <= start and
-                        0 <= start - a[2] <= HYBRID_REVIEW.left_anchor_distance and
-                        not re.search(r'[;.!?]', sentence[a[2]:start])]
-                right = [a for a in mentions if a[1] >= end and
-                         0 <= a[1] - end <= HYBRID_REVIEW.right_anchor_distance and
-                         not re.search(r'[;.!?]', sentence[end:a[1]])]
-                if not left or not right:
-                    continue
-                a = max(left, key=lambda x: x[2])
-                b = min(right, key=lambda x: x[1])
-                na, nb = _hybrid_stem(a[0]), _hybrid_stem(b[0])
-                if na == nb or set(na.split()) & set(nb.split()):
-                    continue
-                pair = tuple(sorted((na, nb)))
-                key = (pair, category)
-                if key in seen:
-                    continue
-                seen.add(key)
-                records.append({'i': i, 'sentence': sentence,
-                                'pair': pair, 'labels': (a[0], b[0]),
-                                'category': category, 'cue': cue,
-                                'cue_context': clean_text(sentence[start:b[2]])[:125],
-                                'qualified': bool(_HYBRID_MODAL.search(sentence)),
-                                'source': p.source, 'ordinal': p.ordinal,
-                                'distance': b[1] - a[2]})
+                matches = []
+                for category, pattern in _HYBRID_RELATION_PATTERNS:
+                    matches.extend((m.start(), m.end(), category, m.group(), 'cue')
+                                   for m in pattern.finditer(clause))
+                for m in _HYBRID_PASSIVE.finditer(clause):
+                    passive_verb = m.group().casefold()
+                    category = ('source-described consequence'
+                                if any(v in passive_verb for v in
+                                       ('caused', 'created', 'produced')) else
+                                'reported change'
+                                if any(v in passive_verb for v in
+                                       ('increased', 'decreased', 'replaced')) else
+                                'constraint / opposition'
+                                if any(v in passive_verb for v in
+                                       ('prohibited', 'restricted', 'limited',
+                                        'prevented', 'excluded')) else
+                                'reported support / evidence'
+                                if 'supported' in passive_verb else
+                                'authority / influence')
+                    matches.append((m.start(), m.end(), category,
+                                    m.group(), 'passive'))
+                for start, end, category, cue, mode in sorted(matches)[:18]:
+                    if category == 'source-described consequence' and cue.casefold() == 'causes':
+                        if re.match(r'\s+(?:in|of|for|before)\b', clause[end:]):
+                            continue
+                    # A participle modifying the following noun is not a
+                    # finite relation, e.g. 'the appointed authority'.
+                    if (cue.casefold().endswith(('ed', 'ing')) and
+                            re.search(r'^\s+[A-Za-z]+\b', clause[end:]) and
+                            not re.search(r'\b(?:was|were|is|are|be|been|has|have|had)\s*$',
+                                          clause[:start], re.I)):
+                        preceding = _HYBRID_MENTION_WORD.findall(clause[:start])
+                        if len(preceding) <= 1 or (preceding and preceding[-1].casefold()
+                                                    in {'the', 'a', 'an', 'this', 'that'}):
+                            continue
+                    left = _hybrid_left_phrase(clause, start)
+                    right = _hybrid_right_phrase(clause, end)
+                    if left is None or right is None:
+                        continue
+                    lower_cue = cue.casefold()
+                    # 'as the' can be a temporal/connective construction,
+                    # not a role; 'support interviews' is a noun modifier,
+                    # not an assertion that Customer supports Interviews.
+                    if lower_cue.startswith('as ') and (
+                            start-left[2] > 3 or
+                            re.match(r'^(?:as|and|but|or|such)\b', left[0], re.I)):
+                        continue
+                    if lower_cue in {'support', 'control', 'influence', 'increase',
+                                     'decrease', 'change'} and not re.match(
+                            r'\s+(?:the|a|an|this|these|those|their|its|'
+                            r'our|your|his|her|[A-Z][a-z]{2,})\b',
+                            clause[end:]):
+                        continue
+                    if mode == 'passive' and left and right:
+                        # The surface grammatical subject is the patient.
+                        # Retain observed span order, label voice and roles.
+                        pass
+                    row = _hybrid_make_row(passages, i, sentence, clause, cs,
+                                           start, end, category, cue, left, right,
+                                           frame, extractor_id='passive' if mode == 'passive' else 'clause_cue',
+                                           voice='passive' if mode == 'passive' else 'active')
+                    if row:
+                        stats['tier_1' if row['tier'] == 1 else 'tier_2'] += 1
+                        records.append(row)
+                    if len(records) >= limit_records:
+                        break
+                # A nominal relation with two explicit PP complements can
+                # capture relationships that finite-verb scanning misses.
+                for category, nominal, connector in _HYBRID_NOMINAL:
+                    for m in list(nominal.finditer(clause))[:4]:
+                        link = connector.search(clause, m.end())
+                        if not link or link.start()-m.end() > 95:
+                            continue
+                        first_chunk = clause[m.end():link.start()]
+                        if not first_chunk.strip() or re.search(r'[,;.!?]', first_chunk):
+                            continue
+                        left_offset = len(first_chunk) - len(first_chunk.lstrip())
+                        left_trimmed = first_chunk.strip()
+                        if len(_HYBRID_MENTION_WORD.findall(left_trimmed)) > 9:
+                            continue
+                        left = (left_trimmed, m.end()+left_offset,
+                                m.end()+left_offset+len(left_trimmed))
+                        right = _hybrid_right_phrase(clause, link.end())
+                        if not right:
+                            continue
+                        row = _hybrid_make_row(
+                            passages, i, sentence, clause, cs, m.start(), m.end(),
+                            category, m.group(), left, right, frame,
+                            extractor_id='nominal_pp', voice='nominal')
+                        if row:
+                            stats['tier_1' if row['tier'] == 1 else 'tier_2'] += 1
+                            records.append(row)
+                        if len(records) >= limit_records:
+                            break
                 if len(records) >= limit_records:
                     break
             if len(records) >= limit_records:
                 break
+        frames[p.source] = frame
         if len(records) >= limit_records:
             break
-    return records, {'anchor_vocabulary': len(vocabulary),
-                     'cue_observations': len(records),
-                     'capped': len(records) >= limit_records,
-                     'repeated_openers': len(opener_set)}
+    stats.update({'anchor_vocabulary': vocab_size,
+                  'cue_observations': len(records), 'capped': len(records) >= limit_records,
+                  'repeated_openers': len(openers)})
+    return records, dict(stats)
+
+
+
+def hybrid_fixture_benchmark():
+    """Small deterministic extraction regression suite, not a gold evaluation.
+
+    All fixtures are intentionally simple source sentences or known hard
+    negative constructions. They MUST NOT be used to infer general precision.
+    No external model, network request or test-specific extraction rule.
+    """
+    cases = [
+        ('The Senate serves as a court of impeachments.',
+         ('court', 'senate'), 1, True),
+        ('The Universe is a Mental Creation of THE ALL.',
+         ('creation', 'universe'), 1, True),
+        ('The committee regulates the rules of eligibility for new members.',
+         ('committee', 'rules'), 1, True),
+        ('The appointment of auditors by the board was documented.',
+         ('auditor', 'board'), 1, True),
+        ('The dependence of the department on external funding was reported.',
+         ('department', 'funding'), 1, True),
+        ('The Circles reverse the nature of that Commandment which in Spaceland '
+         'regulates the relations between parents and children.',
+         ('children', 'spaceland'), 1, False),
+        ('But they belong to the Universe, and are subject to its conditions.',
+         ('condition', 'universe'), 1, False),
+        ('The President, who is the head of the executive department, is the '
+         'presiding member also of the Senate.',
+         ('head', 'president'), 1, False),
+        ('The Senate would influence the Executive.',
+         ('executive', 'senate'), 1, False),
+        ('The appointed authority approves the request.',
+         ('request', 'the'), 1, False),
+        ('Customer support interviews described uneven expectations.',
+         ('customer', 'interview'), 1, False),
+        ('A SECOND objection to the Senate, as a court of impeachments, '
+         'is that it concentrates power.',
+         ('court', 'senate'), 1, False),
+    ]
+    passages = [Passage(j+1, 'fixture.txt', f'line {j+1}', sentence, j+1)
+                for j, (sentence, _, _, _) in enumerate(cases)]
+    records, _ = _hybrid_relation_records(
+        passages, np.array([]), np.zeros((len(passages), 0)), [], 250)
+    passed = 0
+    misses = []
+    for j, (_, pair, tier, expected) in enumerate(cases):
+        observed = any(r['i'] == j and r['pair'] == pair and r['tier'] == tier
+                       for r in records)
+        if observed == expected:
+            passed += 1
+        else:
+            misses.append(f'fixture {j+1}: expected={expected}, observed={observed}')
+    return {'passed': passed, 'total': len(cases), 'failures': misses,
+            'scope': 'known, fixed syntactic fixtures only; not independent validation'}
 
 
 def _hybrid_strict_overlap(probe, findings, passages):
@@ -2953,7 +3380,11 @@ def _hybrid_semantic_links(passages, X, records, strict_findings=(), max_links=2
             r2 = sampled[b]
             if r1['source'] == r2['source'] and abs(r1['ordinal']-r2['ordinal']) <= 4:
                 continue
-            if r1['category'] != r2['category']:
+            if (r1['tier'] != 1 or r2['tier'] != 1 or
+                    r1['frame'] != r2['frame'] or
+                    r1['category'] != r2['category'] or
+                    r1['polarity'] != r2['polarity'] or
+                    r1['modality'] != r2['modality']):
                 continue
             if r1['pair'] == r2['pair'] or r1['i'] in strict_ids or r2['i'] in strict_ids:
                 continue
@@ -3014,7 +3445,7 @@ def _hybrid_graph_bridges(probes, passages, max_bridges=2):
     """
     by_node = defaultdict(list)
     for probe in probes:
-        if probe.get('covered_by'):
+        if probe.get('covered_by') or not probe.get('graph_eligible'):
             continue
         for node in probe['pair']:
             by_node[node].append(probe)
@@ -3028,7 +3459,7 @@ def _hybrid_graph_bridges(probes, passages, max_bridges=2):
                 outer_b = next((x for x in b['pair'] if x != shared), None)
                 if not outer_a or not outer_b or outer_a == outer_b:
                     continue
-                if a['category'] == b['category']:
+                if a['category'] == b['category'] or a['frame'] != b['frame']:
                     continue
                 if set(a['evidence']) & set(b['evidence']):
                     continue
@@ -3070,122 +3501,105 @@ def _hybrid_graph_bridges(probes, passages, max_bridges=2):
 
 
 def hybrid_relationship_layer(passages, X, terms, topics, strict_findings, max_probes=4):
-    """Graph-based relationship probes from source-visible, typed lexical cues.
+    """Source-span relationship observations; only tier-1 edges enter graphs.
 
-    Nodes are literal corpus labels. Edges require original text mentioning
-    both labels with an explicit nearby cue. Graph structure only prioritizes
-    inspection; it cannot infer direction, semantics or truth.
+    Graph eligibility is a structural assertion, NOT factual verification.
+    Tier-2 observations remain visible as review leads and as optional
+    candidates for independently screened distributional retrieval.
     """
     records, stats = _hybrid_relation_records(passages, terms, X, topics)
     groups = defaultdict(list)
-    for r in records:
-        groups[(r['pair'], r['category'])].append(r)
-    neighbors = defaultdict(set)
-    for (a_b, category), rows in groups.items():
-        a, b = a_b
-        neighbors[a].add(b)
-        neighbors[b].add(a)
+    for row in records:
+        groups[(row['pair'], row['category'], row['frame'])].append(row)
+    # Rank by independent source support, grounded participant spans and
+    # corpus diversity. An unqualified repeated generic copula is not proof.
     candidates = []
-    for (pair, category), rows in groups.items():
-        evidence_rows, duplicate_count = _hybrid_distinct_evidence(rows, 3)
+    for (pair, category, frame), rows in groups.items():
+        evidence_rows, _ = _hybrid_distinct_evidence(rows, 3)
         if not evidence_rows:
             continue
-        evidence_ids = [r['i'] for r in evidence_rows]
-        # Strong relations must be supported by multiple source stretches;
-        # single quotes and hypothetical questions are always exploratory.
-        independently_supported = len(evidence_rows) >= 2
-        qualified = sum(r['qualified'] for r in evidence_rows)
-        # Do not fill display slots with a weak one-off coincidence. Only a
-        # short, unqualified explicit relation can be an isolated probe;
-        # broad 'suggested', 'rather than', 'is the' and 'as a' cues need
-        # evidence in more than one separated source stretch.
-        single = len(evidence_rows) == 1
-        # Repeated observations within the same paragraph group count as
-        # ONE independent evidence stretch, but their recurrence can justify
-        # displaying a carefully labeled exploratory lead.
-        local_recurrence = (single and
-                            len({r['i'] for r in rows}) >= 2 and
-                            category in ('role / identity', 'authority / influence'))
-        if single:
-            row = evidence_rows[0]
-            cue = row['cue'].lower().strip()
-            strong_cue = (row['category'] in (
-                'authority / influence', 'dependence / requirement',
-                'source-described consequence', 'constraint / opposition') or
-                cue in ('serves as', 'acts as', 'functions as',
-                        'differs from'))
-            if local_recurrence:
-                if row['distance'] > 80:
-                    continue
-            elif row['qualified'] or row['distance'] > 55 or not strong_cue:
+        tier_1 = [r for r in evidence_rows if r['tier'] == 1]
+        if len(evidence_rows) == 1 and not tier_1:
+            # Display a single tier-2 candidate only when it has multiple
+            # independently observed literal occurrences in the same source.
+            if len({r['i'] for r in rows}) < 2:
                 continue
-        graph_degree = len(neighbors[pair[0]] | neighbors[pair[1]]) - 2
-        graph_degree = max(0, graph_degree)
-        score = (min(len(evidence_rows), 3) * 1.6 +
-                 min(len({r['source'] for r in evidence_rows}), 3) * .4 +
-                 .08 * min(graph_degree, 5) +
-                 .2 * min(len(rows), 12) - .55 * qualified)
-        title = f'{pair[0]} ↔ {pair[1]} · {category}'
-        probe = {'name': title, 'pair': pair, 'category': category,
+        score = (1.8 * len(tier_1) + .9 * (len(evidence_rows)-len(tier_1))
+                 + .25 * min(len(rows), 8)
+                 + .3 * len({r['source'] for r in evidence_rows}))
+        representative = (tier_1 or evidence_rows)[0]
+        canonical = representative['canonical']
+        left, right = canonical.participants
+        # The headline keeps complete literal participant phrases, not bare
+        # TF-IDF anchor terms; direction is NOT inferred from word order.
+        headline = (f'{clean_text(left.text)[:65]} -- {canonical.cue_verbatim} -- '
+                    f'{clean_text(right.text)[:65]}')
+        probe = {'name': headline, 'pair': pair, 'category': category,
                  'cue_text': [r['cue_context'] for r in evidence_rows],
-                 'evidence': evidence_ids,
+                 'evidence': [r['i'] for r in evidence_rows],
                  'sentences': [r['sentence'] for r in evidence_rows],
                  'total_observations': len(rows),
-                 'same_stretch_repetitions': len(rows) if local_recurrence else 0,
+                 'same_stretch_repetitions': 0,
                  'separated_examples': len(evidence_rows),
-                 'qualified_examples': qualified,
-                 'graph_neighbors': graph_degree,
-                 'retrieval_method': 'literal anchors + nearby typed cue',
-                 'level': ('Developing relationship probe' if independently_supported
+                 'qualified_examples': sum(r['tier'] != 1 for r in evidence_rows),
+                 'tier_1_examples': len(tier_1),
+                 'graph_neighbors': 0,
+                 'retrieval_method': 'clause-first literal participant spans',
+                 'level': ('Developing relationship probe' if len(evidence_rows) >= 2
                            else 'Exploratory relationship probe'),
-                 'score': score,
-                 'question': (f'Do these passages, including wording such as '
-                              f'"{evidence_rows[0]["cue_context"]}", describe a '
-                              f'substantive {category} relationship between '
-                              f'"{pair[0]}" and "{pair[1]}"?'),
-                 'caution': ('The cue is a literal textual pattern, not a verified '
-                             'subject–predicate–object parse. Word order does not '
-                             'prove direction, and sources may be quoted, hypothetical, '
-                             'negated or otherwise qualified.')}
+                 'score': score, 'frame': frame,
+                 'graph_eligible': (len(tier_1) >= 2),
+                 'validation_tier': (1 if tier_1 else 2),
+                 'validation_note': representative['validation_note'],
+                 'participants': [(left.text, left.head, left.start, left.end),
+                                  (right.text, right.head, right.start, right.end)],
+                 'polarity': canonical.polarity,
+                 'modality': canonical.modality,
+                 'stance': canonical.stance,
+                 'voice': canonical.voice,
+                 'question': (f'Do the original passages support this observed '
+                              f'{category} wording involving "{left.text}" and '
+                              f'"{right.text}"? Review the participants, '
+                              'attribution, and context.'),
+                 'caution': ('Source spans are exact; grammatical roles remain '
+                            'heuristic. Tier 1 means eligible for graph review, '
+                            'not a proven claim. Tier 2 records are never graph '
+                            'edges. No AI inference is used.')}
         covered = _hybrid_strict_overlap(probe, strict_findings, passages)
         probe['covered_by'] = covered
-        # The strict detector is already the appropriate place for this
-        # observation. Do not reintroduce it under a different graph label.
-        if covered:
-            continue
-        # This matters especially when a corpus has many semantic variants
-        # on the same theme: a new edge must carry new source support.
-        candidates.append(probe)
-    candidates.sort(key=lambda r: (bool(r['covered_by']),
+        if not covered:
+            candidates.append(probe)
+    candidates.sort(key=lambda r: (-r['tier_1_examples'],
                                    -int(r['separated_examples'] >= 2),
                                    -r['score'], r['name']))
-    picked = []
-    single_count = 0
+    selected = []
     for probe in candidates:
-        if probe['separated_examples'] == 1 and single_count >= 1:
+        if any((probe['pair'] == old['pair'] and probe['category'] == old['category'])
+               or (set(probe['evidence']) & set(old['evidence']))
+               for old in selected):
             continue
-        if any(bool(set(probe['evidence']) & set(old['evidence']))
-               for old in picked):
-            continue
-        if any(probe['pair'] == old['pair'] for old in picked):
-            continue
-        picked.append(probe)
-        if probe['separated_examples'] == 1:
-            single_count += 1
-        if len(picked) >= max_probes:
+        selected.append(probe)
+        if len(selected) >= max_probes:
             break
-    bridges, bridge_stats = _hybrid_graph_bridges(candidates, passages)
-    semantic, semantic_stats = _hybrid_semantic_links(passages, X, records, strict_findings)
+    # CRITICAL: only structurally validated, independently repeated edges
+    # can participate in graph paths. Ambiguous probe records stay visible.
+    graph_edges = [p for p in candidates if p['graph_eligible']]
+    bridges, bridge_stats = _hybrid_graph_bridges(graph_edges, passages)
+    semantic, semantic_stats = _hybrid_semantic_links(
+        passages, X, records, strict_findings)
     stats.update({'typed_relation_groups': len(groups),
                   'candidate_edges': len(candidates),
-                  'selected_edges': len(picked),
-                  'overlap_with_strict': sum(bool(p['covered_by']) for p in picked),
+                  'selected_edges': len(selected),
+                  'graph_eligible_edges': len(graph_edges),
+                  'selected_tier_1': sum(p['validation_tier'] == 1 for p in selected),
+                  'selected_tier_2': sum(p['validation_tier'] == 2 for p in selected),
+                  'overlap_with_strict': 0,
                   'semantic_retrieval': semantic_stats,
                   'graph_bridges': bridge_stats,
                   'review_settings': vars(HYBRID_REVIEW),
-                  'scope': 'bounded literal-cue graph, not a complete relation extractor',
+                  'scope': 'bounded clause-first participant spans; not a dependency parse',
                   'not_calibrated': True})
-    return picked, bridges, semantic, stats
+    return selected, bridges, semantic, stats
 
 
 def hybrid_probe_csv(analysis):
@@ -3193,7 +3607,8 @@ def hybrid_probe_csv(analysis):
     result = io.StringIO(newline='')
     keys = ['kind', 'name', 'level', 'category', 'cue', 'source', 'location',
             'pid', 'observed_sentence', 'full_passage', 'overlap_with_strict',
-            'semantic_similarity', 'lexical_overlap']
+            'semantic_similarity', 'lexical_overlap', 'validation_tier',
+            'stance', 'modality', 'polarity', 'frame', 'participant_spans']
     wr = csv.DictWriter(result, fieldnames=keys)
     wr.writeheader()
     for kind, collection in (('typed relationship', analysis.get('hybrid_probes', [])),
@@ -3210,7 +3625,13 @@ def hybrid_probe_csv(analysis):
                           'full_passage': p.text,
                           'overlap_with_strict': entry.get('covered_by', ''),
                           'semantic_similarity': entry.get('similarity', ''),
-                          'lexical_overlap': entry.get('lexical_overlap', '')}
+                          'lexical_overlap': entry.get('lexical_overlap', ''),
+                          'validation_tier': entry.get('validation_tier', ''),
+                          'stance': entry.get('stance', ''),
+                          'modality': entry.get('modality', ''),
+                          'polarity': entry.get('polarity', ''),
+                          'frame': entry.get('frame', ''),
+                          'participant_spans': str(entry.get('participants', ''))}
                 wr.writerow({k: ("'" + str(v) if str(v).lstrip().startswith(
                     ('=', '+', '-', '@')) else v) for k, v in values.items()})
     return result.getvalue()
@@ -3451,6 +3872,7 @@ def build_analysis(passages, profile):
     # strict finding counts or triggers external model requests.
     hybrid_probes, hybrid_bridges, hybrid_semantic, hybrid_stats = hybrid_relationship_layer(
         passages, X, terms, topics, findings)
+    hybrid_stats['fixture_benchmark'] = hybrid_fixture_benchmark()
     # Annotate overlap after strict findings exist, before final signal display.
     signals = _signal_finalize_candidates(signals, findings, passages, max_signals=4)
     signal_stats['displayed_signals'] = len(signals)
@@ -4641,7 +5063,7 @@ def export_report(analysis):
                      'Observed sentence: ' + sentence, '', '````text', p.text, '````', '']
     rows += ['', '## Experimental hybrid relationship probes', '',
              'Typed relationship-cue observations are leads, not grammatical parses, verified assertions, or evidence-backed finding counts.',
-             'Graph adjacency ranks inspection priority; it does not establish cause, direction, or truth.', '']
+             'Only tier-1 source-span relationships with repeated independent evidence may form graph edges. No graph path proves causality or truth.', '']
     if not analysis.get('hybrid_probes'):
         rows += ['No typed relationship probes selected.', '']
     for n, probe in enumerate(analysis.get('hybrid_probes', []), 1):
@@ -4650,6 +5072,8 @@ def export_report(analysis):
                  f"Distinct source stretches: {probe['separated_examples']}; "
                  f"textual observations: {probe['total_observations']}; "
                  f"qualified or hypothetical examples displayed: {probe['qualified_examples']}",
+                 f"Validation tier: {probe.get('validation_tier', 2)}; graph-eligible: {probe.get('graph_eligible', False)}; frame: {probe.get('frame', 'unspecified')}; stance: {probe.get('stance', 'unresolved')}; modality: {probe.get('modality', 'unresolved')}; polarity: {probe.get('polarity', 'unresolved')}",
+                 f"Participant span audit: {probe.get('participants', [])}; note: {probe.get('validation_note', '')}",
                  f"Strict overlap: {probe.get('covered_by') or 'none detected by literal check'}",
                  'Question: ' + probe['question'],
                  'Caution: ' + probe['caution'], '']
@@ -4996,11 +5420,12 @@ def main():
                            file_name='signalfoundry_signal_indicators.csv', mime='text/csv')
         st.divider()
         st.subheader('Experimental hybrid relationship probes')
-        st.caption('Typed relationship phrases are source-language indicators, not parsed or verified propositions. The graph counts inspectable connections only. No AI provider is used.')
+        st.caption('Relationship arguments are extracted from source clauses, not selected from a pre-existing vocabulary. Tier 1 is graph-eligible only with independently repeated support; Tier 2 is review-only. Neither is verified truth. No AI provider is used.')
         for n, probe in enumerate(analysis.get('hybrid_probes', []), 1):
             with st.expander(f"Probe {n}: {probe['name']} · {probe['level']}", expanded=n == 1):
                 st.write(probe['question'])
-                st.caption(f"Separated evidence: {probe['separated_examples']}; total cue observations: {probe['total_observations']}; graph neighbors (descriptive): {probe['graph_neighbors']}; qualified examples: {probe['qualified_examples']}.")
+                st.caption(f"Separated evidence: {probe['separated_examples']}; total cue observations: {probe['total_observations']}; validation tier: {probe.get('validation_tier', 2)}; tier-1 examples: {probe.get('tier_1_examples', 0)}; graph-eligible: {probe.get('graph_eligible', False)}.")
+                st.caption(f"Context: {probe.get('frame', '')}; stance: {probe.get('stance', '')}; polarity: {probe.get('polarity', '')}; modality: {probe.get('modality', '')}; participant spans: {probe.get('participants', [])}")
                 if probe.get('covered_by'):
                     st.caption('Overlaps an existing strict observation: ' + probe['covered_by'])
                 st.caption(probe['caution'])
